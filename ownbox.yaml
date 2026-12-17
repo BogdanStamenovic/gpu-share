@@ -15,3 +15,7 @@ commands:
     linux: bin/gpu-share
   gpu-share-frontdoor:
     linux: scripts/frontdoor.sh
+
+dependencies:
+  - go
+  - python
