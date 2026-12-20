@@ -248,6 +248,14 @@ Parking (2026-12-20):
 - **Not exercised with a real phone call.** Calls were simulated with
   `gpu-share call begin/end` and a stand-in for calld's `/health`, against a
   second broker on a side port. The live broker runs the same code since then.
+- **"Parked by a call" vs "hung".** A job (an agent's FLUX render, a training run)
+  stalls for the whole call, up to the 1 h cap. To tell the two apart:
+  `seethis status` lists it with state `parked`/`hibernated`, and
+  `gpu-share status` shows it under `"parked"` with `call_active: true`. If
+  neither lists it, it is not frozen by a call.
+- **Every eligible job is frozen on every call**, even one that would fit beside
+  the call's 5.1 GB reserve. That follows his words ("calls get priority");
+  freezing only what the call plan needs gone would be a small option, not built.
 - **A frozen job is frozen, not slower.** Anything talking to it (a training
   loop's dataloader workers, a client of a frozen server) waits too, and may hit
   its own timeouts on a long call. A client of the frozen llama-server sees its
