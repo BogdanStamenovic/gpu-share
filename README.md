@@ -32,7 +32,8 @@ clients (OpenHands, agents, hotline-calld)
         │
         ├─ before any load: snapshot VRAM (nvidia-smi, ollama /api/ps, cvoiced's PID)
         │  and evict what has to go: cvoiced first, then idle LLMs, largest first
-        ├─ call lease (hotline-calld): reserve 5.1 GB from ring to hang-up
+        ├─ call lease (hotline-calld): reserve 5.1 GB from ring to hang-up,
+        │  and freeze every other GPU job with seethis until hang-up
         └─ reconcile every 5 s: health-poll calls, stop an idle llama-server,
            evict an ollama model left split across CPU and GPU once it fits fully
 ```
@@ -66,6 +67,65 @@ clients (OpenHands, agents, hotline-calld)
 - **Degrades instead of failing.** No nvidia-smi or a failed snapshot: requests
   are forwarded unmanaged. llama-server missing or crashing on load: the routed
   model is served by stock ollama.
+
+### Calls freeze other GPU jobs (seethis)
+
+Before 2026-12-20 the broker could only evict what it understood: cvoiced, ollama
+models and its own llama-server. A torch job or any other CUDA process kept its
+VRAM, and its compute, through a call. Now, for as long as a call is up, every
+other GPU user is frozen with [seethis](../seethis) (manager-27's tool) and thawed
+after hang-up.
+
+- **What is a call.** A lease (`call/begin` to `call/end`, renewed every 30 s), or
+  calld's `/health` saying `voice_legs > 0` or `inbound.inCall`. **Not
+  `active_calls`**: it counts conversations not yet closed, and an answered
+  outbound call can leave its conversation open after the BYE, so it can read 1
+  with nobody on the phone (hotline-call HANDOFF.md, 2026-12-20). Keyed on it,
+  parking would have frozen his jobs indefinitely. The health poll ignores it
+  now for the old eviction hold as well.
+- **What gets frozen.** Every CUDA process in `nvidia-smi` that is this uid's,
+  holds at least `min_mib` (256), and is not in `never_units` (cvoiced,
+  hotline-calld with its Whisper, ollama, the broker) or `never_exe` (browsers,
+  the compositor). A browser's GPU process does show up as a CUDA app: Chrome's
+  held 105 MiB during testing, and freezing it would hang someone's browser for
+  nothing. Ollama models are not frozen: seethis cannot park the ollama runner,
+  so they keep the unload path. The broker's own llama-server is frozen when it
+  is mid-request, so the stream pauses instead of dying; idle, it is just stopped.
+  A job started mid-call is frozen within one reconcile tick (5 s).
+- **RAM or disk.** He asked for "hibernated to disk". Measured on this box, same
+  job, both modes free the VRAM within 2 s of `call begin`, but disk is 3-5x
+  slower out and back, and the way back sits right after hang-up:
+
+  | Job (VRAM) | RAM park: out / back | Disk hibernate: out / back |
+  |---|---:|---:|
+  | torch, 1.4 GB | 0.61 s / 0.40 s | 1.84 s / 1.77 s |
+  | torch, 4.1 GB | 1.74 s / 0.87 s | 9.10 s / 4.88 s |
+  | llama-server mid-stream, 3.4 GB | 5.16 s / 0.97 s | not allowed (below) |
+
+  So `park.mode: auto` parks in RAM, and hibernates to disk only when
+  `MemAvailable + SwapFree` cannot hold the job's VRAM plus `ram_margin_mib`
+  (1 GiB). If CRIU refuses a dump (an external pipe, say), it falls back to RAM
+  when RAM can hold the bare VRAM; if neither fits, the job keeps running and the
+  failure is logged. `mode: ram` or `mode: disk` forces one. The llama-server
+  child is never dumped to disk: its exit would look like a crash to the broker.
+- **Correctness, measured.** A deterministic torch job writes a checksum chain
+  every 0.2 s; `bench/park/verify.py` recomputes it on the CPU. Every run
+  (RAM and disk, 1.4 and 4.1 GB, a broker kill -9 in between, the cap) came back
+  step-contiguous with matching checksums. The llama-server frozen at token 100
+  for 13 s produced text byte-identical to three warm runs without a call.
+- **Cap.** One call episode may hold jobs frozen for `max_s` (3600 s). Past
+  that, everything is resumed even though the call still looks up, a
+  `!!! CAP` line is logged and noted in `gpu-share status`, and nothing more is
+  frozen until the call state clears. A stuck call signal costs at most an hour.
+- **Crash safety.** Ownership lives in `state_dir/parked.json`, written *before*
+  seethis is asked to freeze (an intent with the PID), then updated with
+  seethis's record id. A new broker re-adopts what `seethis status` still holds
+  (by id, or by PID for a bare intent) and thaws it once no call is up. It reads
+  calld's health once *before* that first pass, so a restart in the middle of a
+  call does not thaw jobs. Tested live: kill -9 while frozen with calld still
+  reporting a call, restart, job stays frozen, call ends, job resumes intact.
+  A clean stop (SIGTERM: `systemctl stop`, `ownbox update`, `ownbox remove`)
+  resumes everything first, so removing gpu-share cannot strand a frozen job.
 
 ### The turbo3 fork, measured
 
@@ -116,7 +176,7 @@ deleting config and logs.
 ## Usage
 
 ```sh
-gpu-share status                    # tenants, VRAM, leases, recent evictions
+gpu-share status                    # tenants, VRAM, leases, frozen jobs ("parked"), recent evictions
 gpu-share plan piccolo-gorgone:9b   # dry run: what that load would evict
 gpu-share args piccolo-gorgone:9b   # the llama-server command line it would run
 gpu-share call begin|renew|end      # the call lease, by hand
@@ -133,8 +193,23 @@ Call lease contract (used by hotline-calld):
 | `POST /gpu-share/call/end {"lease"}` | `{"ok":true}`; held loads proceed |
 
 Renew every 30 s. As a backstop, the broker polls `127.0.0.1:8792/health`
-(`inCall`/`active_calls`), so a call without a lease is still protected and a
-crashed calld's lease expires after 90 s.
+(`voice_legs`, `inbound.inCall`; not `active_calls`, see above), so a call
+without a lease is still protected and a crashed calld's lease expires after 90 s.
+
+Parking config (`park` in config.json, defaults shown by `gpu-share config`):
+
+| Field | Default | Meaning |
+|---|---|---|
+| `enabled` | true | off: calls only evict, as before |
+| `seethis` | ~/.local/bin/seethis | missing binary: parking off, logged once |
+| `mode` | auto | auto, ram or disk |
+| `ram_margin_mib` | 1024 | RAM kept free beyond the frozen VRAM before choosing disk |
+| `max_s` | 3600 | cap per call episode |
+| `timeout_s` | 10 | how long a park waits for in-flight CUDA work |
+| `min_mib` | 256 | smaller GPU users are left running |
+| `never_units` | cvoiced, hotline-calld, ollama, gpu-share | never frozen |
+| `never_exe` | chrome, chromium, firefox, gnome-shell, Xwayland, Xorg | never frozen |
+| `turbo` | true | freeze a busy llama-server instead of killing its request |
 
 ## Limitations
 
@@ -167,3 +242,35 @@ eviction for an ollama load, split repair, idle stop. What does not exist yet, o
   q8_0-K + q4_0-V runs on a slow path. Neither is offered as a profile.
 - turbo3 at 262k leaves ~440 MiB spare at peak. Larger batches or `-np > 1`
   will not fit.
+
+Parking (2026-12-20):
+
+- **Not exercised with a real phone call.** Calls were simulated with
+  `gpu-share call begin/end` and a stand-in for calld's `/health`, against a
+  second broker on a side port. The live broker runs the same code since then.
+- **A frozen job is frozen, not slower.** Anything talking to it (a training
+  loop's dataloader workers, a client of a frozen server) waits too, and may hit
+  its own timeouts on a long call. A client of the frozen llama-server sees its
+  stream stall for the whole call.
+- **RAM park holds the VRAM contents in host RAM** for the length of the call.
+  The headroom check runs per job, at freeze time; RAM that fills up later in
+  the call is not re-checked.
+- **Disk hibernate is CRIU** (`sudo -n criu`): a process with an external pipe,
+  socket or other resource CRIU cannot dump falls back to RAM, or stays running.
+  Restore needs the original PIDs free. Images go to /mnt/offload; 1.4 GB of VRAM
+  made a 2.2 GB image.
+- **The cap is per call episode, not per job.** A job frozen late in a long call
+  is thawed at the same moment as one frozen at the start.
+- **Another user's GPU processes are never frozen** (seethis would need root for
+  them), nor anything below 256 MiB.
+- **seethis is a separate ownbox tool.** gpu-share does not install it; without
+  it, calls only evict, as before.
+
+## Next steps
+
+He asked for the same priority for **RAM and CPU time** later ("calls get
+priority so other stuff gets hibernated"). Not built. The likely shape: during a
+call, lower other jobs' CPU weight (`systemd-run`/cgroup `cpu.weight`, or
+SIGSTOP for the worst offenders) and, when MemAvailable drops below what the call
+needs, hibernate the largest non-call processes to disk with seethis. The call
+detection, the ownership file and the cap built here would carry over.

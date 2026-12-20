@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"os"
 	"sort"
 	"sync"
 	"time"
@@ -21,6 +22,9 @@ type Broker struct {
 	Ollama *Ollama
 	Turbo  *Turbo
 	Cvoice *CvoiceClient
+	// Seethis freezes other GPU users during calls; nil when parking is off.
+	Seethis Seethis
+	env     parkEnv
 
 	loadMu sync.Mutex // one eviction+load at a time
 
@@ -32,12 +36,28 @@ type Broker struct {
 	healthIn  bool // hotline-calld says a call is up
 	callWake  chan struct{}
 	lastEvict []string
+
+	parkOp     sync.Mutex // one SyncParking/resume pass at a time
+	pmu        sync.Mutex // guards the fields below; never take b.mu while holding it
+	parked     []parkEntry
+	episode    time.Time // when the current call (as parking sees it) began
+	capped     bool
+	parkFailed map[int]time.Time
 }
 
 func New(cfg Config) *Broker {
 	hc := &http.Client{Timeout: 30 * time.Second}
 	o := &Ollama{Base: cfg.Ollama, ModelsDir: cfg.OllamaModels, HTTP: hc}
+	var st Seethis
+	if cfg.Park.Enabled {
+		if _, err := os.Stat(cfg.Park.Seethis); err == nil {
+			st = SeethisCLI{Bin: cfg.Park.Seethis, TimeoutS: cfg.Park.TimeoutS}
+		} else {
+			log.Printf("park: %s not found; GPU jobs will not be frozen during calls", cfg.Park.Seethis)
+		}
+	}
 	return &Broker{
+		Seethis: st, env: defaultParkEnv(), parkFailed: map[int]time.Time{},
 		Cfg:      cfg,
 		Ollama:   o,
 		Turbo:    &Turbo{Bin: cfg.LlamaServer, Port: cfg.TurboPort, StateDir: cfg.StateDir, Ollama: o},
@@ -145,6 +165,9 @@ func (b *Broker) PlanFor(ctx context.Context, t Target) (Plan, []Tenant, error) 
 		return Plan{}, ts, err
 	}
 	if b.resident(t, ts) {
+		if _, pid := b.Turbo.Running(); t.Kind == "turbo" && b.isParked(pid) {
+			return Plan{Hold: true, Reason: "parked for a live call"}, ts, nil
+		}
 		return Plan{Reason: "already resident"}, ts, nil
 	}
 	in := PlanIn{TotalMiB: g.TotalMiB, UsedMiB: g.UsedMiB, MarginMiB: b.Cfg.MarginMiB, Tenants: ts,
@@ -325,11 +348,9 @@ func (b *Broker) CallBegin(id string) Lease {
 	defer cancel()
 	if p, err := b.callPlan(ctx); err == nil {
 		l.Plan = &p
-		if len(p.Actions) > 0 {
-			l.Evicting = true
-			go b.makeRoomForCall()
-		}
+		l.Evicting = len(p.Actions) > 0
 	}
+	go b.onCallStart()
 	return l
 }
 
@@ -340,6 +361,15 @@ func (b *Broker) callPlan(ctx context.Context) (Plan, error) {
 	}
 	return MakePlan(PlanIn{TotalMiB: g.TotalMiB, UsedMiB: g.UsedMiB, MarginMiB: b.Cfg.MarginMiB, Tenants: ts,
 		CallActive: true, ReserveMiB: b.Cfg.Call.ReserveMiB, ForCall: true, EvictInflight: b.Cfg.Call.EvictInflight}), nil
+}
+
+// onCallStart freezes other GPU users first (their VRAM then no longer
+// counts), and only then evicts what the call plan still needs gone.
+func (b *Broker) onCallStart() {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	b.SyncParking(ctx)
+	b.makeRoomForCall()
 }
 
 func (b *Broker) makeRoomForCall() {
@@ -368,6 +398,11 @@ func (b *Broker) CallEnd(id string) {
 	b.wakeCallWaitersLocked()
 	b.mu.Unlock()
 	log.Printf("call: end %s", id)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		b.SyncParking(ctx)
+	}()
 }
 
 // --- the feedback loop ---
@@ -388,10 +423,29 @@ func (b *Broker) Reconcile(ctx context.Context) {
 		case <-tick.C:
 		}
 		b.pollCallHealth(ctx)
+		b.SyncParking(ctx)
 		b.stopIdleTurbo()
 		b.fixSplit(ctx)
 	}
 }
+
+// callHealth is the part of hotline-calld's /health the broker reads.
+//
+// active_calls is deliberately not used: it counts conversations not yet
+// closed, and an answered outbound call can leave its conversation open after
+// the BYE (hotline-call HANDOFF.md, 2026-12-20), so it can read 1 with nobody
+// on the phone. With parking wired to it, that would freeze his GPU jobs
+// indefinitely. voice_legs (calls holding STT/TTS models) and inbound.inCall
+// are the "someone is on the phone" signals.
+type callHealth struct {
+	ActiveCalls int `json:"active_calls"`
+	VoiceLegs   int `json:"voice_legs"`
+	Inbound     struct {
+		InCall bool `json:"inCall"`
+	} `json:"inbound"`
+}
+
+func (h callHealth) InCall() bool { return h.VoiceLegs > 0 || h.Inbound.InCall }
 
 func (b *Broker) pollCallHealth(ctx context.Context) {
 	if b.Cfg.Call.HealthURL == "" {
@@ -402,15 +456,10 @@ func (b *Broker) pollCallHealth(ctx context.Context) {
 	req, _ := http.NewRequestWithContext(c, "GET", b.Cfg.Call.HealthURL, nil)
 	in := false
 	if resp, err := http.DefaultClient.Do(req); err == nil {
-		var h struct {
-			Active  int `json:"active_calls"`
-			Inbound struct {
-				InCall bool `json:"inCall"`
-			} `json:"inbound"`
-		}
+		var h callHealth
 		json.NewDecoder(resp.Body).Decode(&h)
 		resp.Body.Close()
-		in = h.Active > 0 || h.Inbound.InCall
+		in = h.InCall()
 	}
 	b.mu.Lock()
 	changed := in != b.healthIn
@@ -423,7 +472,7 @@ func (b *Broker) pollCallHealth(ctx context.Context) {
 	if changed {
 		log.Printf("call: health says in_call=%v (lease held: %v)", in, hadLease)
 		if in && !hadLease {
-			go b.makeRoomForCall()
+			go b.onCallStart()
 		}
 	}
 }
@@ -432,6 +481,9 @@ func (b *Broker) stopIdleTurbo() {
 	prof, _ := b.Turbo.Running()
 	if prof == "" {
 		return
+	}
+	if _, pid := b.Turbo.Running(); b.isParked(pid) {
+		return // frozen for a call: stopping it would kill the request it holds
 	}
 	k := "turbo:" + prof
 	b.mu.Lock()
@@ -487,13 +539,12 @@ func (b *Broker) fixSplit(ctx context.Context) {
 func (b *Broker) Status(ctx context.Context) map[string]any {
 	g, ts, err := b.Snapshot(ctx)
 	sort.Slice(ts, func(i, j int) bool { return ts[i].MiB > ts[j].MiB })
+	prof, pid := b.Turbo.Running()
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	leases := map[string]string{}
 	for id, exp := range b.leases {
 		leases[id] = time.Until(exp).Round(time.Second).String()
 	}
-	prof, pid := b.Turbo.Running()
 	st := map[string]any{
 		"gpu":              map[string]int{"total_mib": g.TotalMiB, "used_mib": g.UsedMiB, "free_mib": g.FreeMiB()},
 		"tenants":          ts,
@@ -501,8 +552,17 @@ func (b *Broker) Status(ctx context.Context) map[string]any {
 		"call_leases":      leases,
 		"call_health_in":   b.healthIn,
 		"turbo":            map[string]any{"profile": prof, "pid": pid},
-		"recent_evictions": b.lastEvict,
+		"recent_evictions": append([]string(nil), b.lastEvict...),
 	}
+	b.mu.Unlock()
+	b.pmu.Lock()
+	st["parked"] = append([]parkEntry(nil), b.parked...)
+	st["parking"] = b.Seethis != nil
+	if !b.episode.IsZero() {
+		st["park_episode_s"] = int(time.Since(b.episode).Seconds())
+		st["park_capped"] = b.capped
+	}
+	b.pmu.Unlock()
 	if err != nil {
 		st["error"] = err.Error()
 	}

@@ -46,6 +46,35 @@ type Config struct {
 
 	Cvoice Cvoice `json:"cvoice"`
 	Call   Call   `json:"call"`
+	Park   Park   `json:"park"`
+}
+
+// Park: during a call, freeze every other GPU user with seethis and thaw it
+// after hang-up.
+type Park struct {
+	Enabled bool   `json:"enabled"`
+	Seethis string `json:"seethis"` // seethis binary; parking is off if it is missing
+	// Mode: "auto" parks in RAM when MemAvailable+SwapFree holds the process's
+	// VRAM plus RAMMarginMiB, otherwise hibernates to disk. "ram" or "disk" force one.
+	Mode         string `json:"mode"`
+	RAMMarginMiB int    `json:"ram_margin_mib"`
+	// MaxS caps one call episode: past it everything is resumed even though
+	// the call still looks active, and nothing more is parked until it clears.
+	// A stuck call signal must not freeze his jobs indefinitely.
+	MaxS     int `json:"max_s"`
+	TimeoutS int `json:"timeout_s"` // seethis park --timeout (CUDA lock wait for in-flight work)
+	// NeverUnits: processes in these systemd units are never frozen: the
+	// call's own GPU users, ollama (seethis cannot park its runner), and the broker.
+	NeverUnits []string `json:"never_units"`
+	// NeverExe: executables (argv[0] basename) never frozen. A browser's GPU
+	// process shows up as a CUDA app (Chrome's, 105 MiB, on 2026-12-20);
+	// freezing it hangs someone's browser to win back almost nothing.
+	NeverExe []string `json:"never_exe"`
+	// MinMiB: smaller GPU users are left running; not worth freezing.
+	MinMiB int `json:"min_mib"`
+	// Turbo: park the broker's own llama-server when it is mid-request,
+	// instead of killing the request. An idle one is still stopped.
+	Turbo bool `json:"turbo"`
 }
 
 type Cvoice struct {
@@ -116,6 +145,18 @@ func Default() Config {
 			Models:        []string{"bge-m3:latest", "bge-m3"},
 			EvictInflight: true,
 		},
+		Park: Park{
+			Enabled:      true,
+			Seethis:      filepath.Join(home, ".local/bin/seethis"),
+			Mode:         "auto",
+			RAMMarginMiB: 1024,
+			MaxS:         3600,
+			TimeoutS:     10,
+			NeverUnits:   []string{"cvoiced.service", "hotline-calld.service", "ollama.service", "gpu-share.service"},
+			NeverExe:     []string{"chrome", "chromium", "firefox", "gnome-shell", "Xwayland", "Xorg"},
+			MinMiB:       256,
+			Turbo:        true,
+		},
 	}
 }
 
@@ -135,6 +176,11 @@ func Load(path string) (Config, error) {
 	}
 	if err := json.Unmarshal(b, &c); err != nil {
 		return c, fmt.Errorf("%s: %w", path, err)
+	}
+	switch c.Park.Mode {
+	case "auto", "ram", "disk":
+	default:
+		return c, fmt.Errorf("park.mode %q: want auto, ram or disk", c.Park.Mode)
 	}
 	for name, prof := range c.Models {
 		if _, ok := c.Profiles[prof]; !ok {

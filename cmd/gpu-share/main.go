@@ -155,6 +155,7 @@ func serve(cfg broker.Config) int {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
+	b.Startup(ctx)
 	go b.Reconcile(ctx)
 	srv := &http.Server{Addr: cfg.Listen, Handler: s}
 	go func() {
@@ -165,6 +166,9 @@ func serve(cfg broker.Config) int {
 	}()
 	log.Printf("gpu-share: listening on %s, ollama at %s, llama-server port %d", cfg.Listen, cfg.Ollama, cfg.TurboPort)
 	err = srv.ListenAndServe()
+	rctx, rcancel := context.WithTimeout(context.Background(), 60*time.Second)
+	b.ResumeOnShutdown(rctx)
+	rcancel()
 	b.Turbo.Stop()
 	if err != nil && err != http.ErrServerClosed {
 		log.Print(err)

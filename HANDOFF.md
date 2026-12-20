@@ -16,6 +16,14 @@ Report: https://claude.ai/artifact/M2dXnVNrndfKRULptyBgcL (private; source in re
   live through :11434 by manager-6.
 - Device map: archserver/gpu-share claimed and verified.
 
+## 2026-12-20: parking (gpu-share-f8)
+- During a call (lease, or calld /health voice_legs>0 || inbound.inCall; NOT active_calls)
+  every other CUDA process is frozen with seethis and thawed after; see README "Calls
+  freeze other GPU jobs". State: ~/.local/state/gpu-share/parked.json, `gpu-share status`
+  ("parked"), `seethis status`. Cap 3600 s per call episode.
+- Not yet exercised with a real phone call; asked Bogdan to call in.
+- Not built: the RAM and CPU-time equivalents (README "Next steps").
+
 ## Open / next
 - Bogdan: default KV profile (turbo3 262k, KLD 0.0246, vs q8_0 128k, KLD 0.0025).
 - Not built: an /api/chat and /api/generate translator for routed models (they go to stock ollama).

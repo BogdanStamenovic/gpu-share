@@ -110,3 +110,32 @@ Controlled runs, bench/ollama_tps.py, temp 0, seed 1, raw prompts. data/bench-ol
 - manager-6 verified the lease through hotline-calld's own client on :11434: begin 56 ms,
   VRAM 7392 -> 2 MiB in 4 s, renew/end OK, bge-m3 embed OK.
 - Report published: https://claude.ai/artifact/M2dXnVNrndfKRULptyBgcL
+
+# 2026-12-20 gpu-share-f8: calls freeze other GPU jobs (seethis)
+
+Order from Bogdan (Discord 1584324037864198246, verified): calls get priority, other GPU
+work is hibernated and resumed after the call. GPU only; RAM and CPU time later.
+
+- Health poll: `active_calls` dropped as a call signal (stale after an answered outbound
+  call, hotline-call HANDOFF:42). Now `voice_legs > 0 || inbound.inCall`. Test
+  TestStaleActiveCallsIsNotACall; mutating back to active_calls makes it fail.
+- park.go / seethis.go: freeze every other CUDA process for the call (lease or health),
+  thaw on end; ownership file written before seethis runs; startup re-adopts; SIGTERM
+  resumes all; cap max_s per episode.
+- Live, isolated test broker on 127.0.0.1:11499 + fake /health (bench/park), my own torch
+  job, checksum chain verified on the CPU each time:
+  RAM 1.4 GB out 0.61 / back 0.40 s; RAM 4.1 GB 1.74 / 0.87 s;
+  disk 1.4 GB 1.84 / 1.77 s; disk 4.1 GB 9.10 / 4.88 s. Chose RAM (auto), disk when
+  MemAvailable+SwapFree < VRAM + 1 GiB.
+- Dead end of my own: the first 4 GB job OOMed itself (int64 arange temp = 8 GB) and the
+  run script waited forever on it; job now fills its ballast in chunks, run.sh aborts if
+  the job dies.
+- kill -9 of the broker while parked, fake calld at voice_legs=1: re-adopted, stayed
+  frozen; voice_legs=0 with active_calls stuck at 1: resumed 2.7 s later, intact.
+- Cap at 20 s (test value): resumed at ~25 s with the !!! CAP log, not re-parked.
+- SIGTERM while parked: resumed before exit.
+- llama-server child (qwen3 4B q4, 3.4 GB) frozen at token 100 for 13 s: out 5.16 s,
+  back 0.97 s, text byte-identical to three warm no-call runs (the cold first run differs
+  from all of them, call or not).
+- Found: Chrome's --type=gpu-process is a CUDA app (105 MiB). Added min_mib 256 and
+  never_exe so a call never freezes a browser.
