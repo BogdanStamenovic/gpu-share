@@ -110,11 +110,18 @@ after hang-up.
   when RAM can hold the bare VRAM; if neither fits, the job keeps running and the
   failure is logged. `mode: ram` or `mode: disk` forces one. The llama-server
   child is never dumped to disk: its exit would look like a crash to the broker.
+- **A call may park with less than the margin.** When the parent waits (no
+  disk) and RAM holds the bare VRAM but not `ram_margin_mib`, a call still parks
+  it, logs `!!! RAM MARGIN SHORT`, and keeps the warning on the entry in
+  `gpu-share status`, so a later OOM kill has an explanation on record.
 - **Disk only for a process nobody waits on** (since 2026-12-21). A CRIU dump
   ends the original process even when it succeeds, so a parent waiting on it (a
   shell, a `gpu-share run` wrapper, a worker pool) sees its child die. Disk is
   used only when the parent is PID 1 or a systemd manager; otherwise RAM, if RAM
-  holds the bare VRAM, or the job keeps running and the skip is logged.
+  holds the bare VRAM, or the job keeps running and the skip is logged. A unit's
+  main process, which systemd does wait on, goes through `seethis --unit`: a
+  runtime `Restart=no` drop-in for the dump, restore through the unit's own
+  ExecStart, so no second copy starts and systemd tracks the restored one.
 - **Correctness, measured.** A deterministic torch job writes a checksum chain
   every 0.2 s; `bench/park/verify.py` recomputes it on the CPU. Every run
   (RAM and disk, 1.4 and 4.1 GB, a broker kill -9 in between, the cap) came back
@@ -182,10 +189,18 @@ with gpu_lease("news-clips", mib=1700, cls="batch") as lease:
   subprocess counts against its parent's lease.
 - **VRAM estimate.** The caller's `mib` is a first guess. The broker samples
   the tree every tick and keeps the peak per lease name in
-  `state_dir/learned-leases.json`; the next lease reserves max(asked, learned).
+  `state_dir/learned-leases.json`; once measured, the next lease reserves the
+  peak + 10%, whatever the caller asked (an overestimate must not hold memory
+  forever).
   Until a fresh lease's process has allocated (`load_grace_s`, 120 s), its
   reservation counts as used, so two back-to-back grants cannot share the same
   free memory.
+- **Loopback only.** `/gpu-share/lease*` and `/gpu-share/call/*` answer 403 to
+  anything but 127.0.0.1/::1. The broker listens on 0.0.0.0 so the LAN and the
+  tailnet reach ollama through it, and a lease can carry a `stop_cmd` (run with
+  `sh -c`), a unit to restart, a `yield_url` to POST to, or a pid to SIGTERM.
+  Status, plan and the model proxy stay open. (hotline-80's review caught this
+  before it shipped.)
 - **Degrades.** Broker down or older than leases: the client proceeds unmanaged
   and says so once. No room within `wait_s`: `gpu-share run` exits 75, or with
   `--cpu-ok` runs the command with `CUDA_VISIBLE_DEVICES=` and

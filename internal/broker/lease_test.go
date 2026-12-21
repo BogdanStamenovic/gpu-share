@@ -1,9 +1,15 @@
 package broker
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -65,12 +71,15 @@ func TestLeaseGrantedAndChildVRAMAttributed(t *testing.T) {
 	if st := b.Status(ctx); len(st["leases"].([]*jobLease)) != 0 {
 		t.Fatalf("lease not reaped: %+v", st["leases"])
 	}
-	if b.leaseNeed(LeaseReq{Name: "news-clips", MiB: 1600}) != 1700 {
+	if b.leaseNeed(LeaseReq{Name: "news-clips", MiB: 1600}) != 1870 {
 		t.Fatalf("peak not learned")
+	}
+	if b.leaseNeed(LeaseReq{Name: "news-clips", MiB: 9000}) != 1870 {
+		t.Fatalf("a measured peak must beat an overestimate")
 	}
 	b2 := New(b.Cfg)
 	b2.loadLearned()
-	if b2.leaseNeed(LeaseReq{Name: "news-clips", MiB: 1600}) != 1700 {
+	if b2.leaseNeed(LeaseReq{Name: "news-clips", MiB: 1600}) != 1870 {
 		t.Fatalf("learned figure not persisted")
 	}
 }
@@ -260,6 +269,9 @@ func TestCallDiskOnlyForUnwaitedProcess(t *testing.T) {
 	if len(f.calls) != 1 || f.calls[0] != "park 5002 " {
 		t.Fatalf("waited-on child must be RAM-parked, not hibernated: %v", f.calls)
 	}
+	if ps := b.ParkedStatus(); len(ps) != 1 || !strings.Contains(ps[0].Warn, "RAM MARGIN SHORT") {
+		t.Fatalf("margin shortfall not on record: %+v", ps)
+	}
 	b.CallEnd("c1")
 	b.SyncParking(context.Background())
 	b.env.headroom = func() int { return 1000 } // not even the bare VRAM: leave it running
@@ -267,5 +279,75 @@ func TestCallDiskOnlyForUnwaitedProcess(t *testing.T) {
 	b.SyncParking(context.Background())
 	if len(f.calls) != 2 { // park, resume, and nothing more
 		t.Fatalf("calls %v", f.calls)
+	}
+}
+
+// A unit's main pid is hibernated through `seethis --unit` (Restart=no for the
+// dump, restore via the unit), never as a bare pid systemd would restart.
+func TestDiskHibernateOfUnitMainGoesThroughUnit(t *testing.T) {
+	b, f, _ := leaseBroker(t, map[int]int{pidRun: 1258})
+	proc := b.env.proc
+	b.env.proc = func(pid int) (procInfo, bool) {
+		if pid == pidRun {
+			return procInfo{UID: os.Getuid(), Unit: "trainer.service", Cmd: "python train.py"}, true
+		}
+		return proc(pid)
+	}
+	b.env.mainPID = func(u string) int {
+		if u == "trainer.service" {
+			return pidRun
+		}
+		return 0
+	}
+	b.env.headroom = func() int { return 1000 } // RAM cannot hold it: disk
+	beginCall(b, "c1")
+	b.SyncParking(context.Background())
+	if len(f.calls) != 1 || f.calls[0] != "hibernate 5001 trainer.service" {
+		t.Fatalf("calls %v", f.calls)
+	}
+}
+
+// The lease and call endpoints can run commands, restart units and freeze
+// jobs: only loopback may use them. Proxy paths and status stay open.
+func TestMutatingEndpointsLoopbackOnly(t *testing.T) {
+	b, _, _ := leaseBroker(t, map[int]int{})
+	s, err := NewServer(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(t.TempDir(), "pwned")
+	body := `{"name":"x","mib":100,"class":"interactive","reclaim":"stop","stop_cmd":"touch ` + marker + `"}`
+	do := func(remote, path, body string) int {
+		req := httptest.NewRequest("POST", path, bytes.NewBufferString(body))
+		req.RemoteAddr = remote
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, req)
+		return w.Code
+	}
+	for _, remote := range []string{"192.168.1.50:40000", "100.72.2.62:40000", "172.17.0.2:40000", "[fd7a:115c::1]:40000"} {
+		for _, p := range []string{"/gpu-share/lease", "/gpu-share/lease/release", "/gpu-share/call/begin", "/gpu-share/call/end"} {
+			if c := do(remote, p, body); c != http.StatusForbidden {
+				t.Fatalf("%s %s: got %d, want 403", remote, p, c)
+			}
+		}
+	}
+	if st := b.Status(context.Background()); len(st["leases"].([]*jobLease)) != 0 || b.CallActive() {
+		t.Fatalf("a refused request changed state: %+v", st)
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatalf("stop_cmd ran")
+	}
+	req := httptest.NewRequest("GET", "/gpu-share/status", nil)
+	req.RemoteAddr = "192.168.1.50:40000"
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, req)
+	if w.Code != 200 {
+		t.Fatalf("status from the LAN: %d", w.Code)
+	}
+	if c := do("127.0.0.1:40000", "/gpu-share/lease", `{"name":"x","mib":100,"class":"batch","pid":`+strconv.Itoa(pidRun)+`}`); c != 200 {
+		t.Fatalf("loopback lease: %d", c)
+	}
+	if c := do("[::1]:40000", "/gpu-share/call/begin", `{}`); c != 200 {
+		t.Fatalf("loopback call begin: %d", c)
 	}
 }

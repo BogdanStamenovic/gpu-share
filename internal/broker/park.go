@@ -38,8 +38,11 @@ type parkEntry struct {
 	At   time.Time `json:"at"`
 	// For: who it was parked for. "call" (or "" from before leases) is thawed
 	// when the call ends; anything else when its VRAM fits again.
-	For   string `json:"for,omitempty"`
-	Prio  int    `json:"prio,omitempty"`
+	For  string `json:"for,omitempty"`
+	Prio int    `json:"prio,omitempty"`
+	// Warn: parked with less RAM to spare than ram_margin_mib (a call may);
+	// kept in status so a later OOM kill has an explanation on record.
+	Warn  string `json:"warn,omitempty"`
 	fails int
 }
 
@@ -319,13 +322,18 @@ func (b *Broker) chooseMode(pid, mib int, kind, forWhom string) (disk, skip bool
 	case orphan:
 		return true, false, fmt.Sprintf("RAM headroom %d MiB < %d MiB + %d margin", head, mib, b.Cfg.Park.RAMMarginMiB)
 	case head >= mib:
-		return false, false, fmt.Sprintf("parent waits on it, so no disk; RAM headroom %d MiB holds the bare %d MiB", head, mib)
+		return false, false, fmt.Sprintf("!!! RAM MARGIN SHORT: parent waits on it, so no disk; RAM headroom %d MiB holds the bare %d MiB "+
+			"but not the %d MiB margin; a call wins, but an OOM kill of this job from here on is this park's doing", head, mib, b.Cfg.Park.RAMMarginMiB)
 	}
 	return false, true, fmt.Sprintf("parent waits on it (no disk) and RAM headroom %d MiB < %d MiB", head, mib)
 }
 
 // reaped: the process's parent is PID 1 or a systemd manager, so nothing
-// waits on it.
+// waits on it. A unit's main process is the exception systemd itself waits on:
+// it would see the dump as an exit and, with Restart=, start a second copy that
+// collides with the restore. parkOne hands such a pid to `seethis --unit`,
+// which sets a runtime Restart=no drop-in for the dump and restores through
+// the unit's own ExecStart, so systemd tracks it again.
 func (b *Broker) reaped(pid int) bool {
 	pp := b.env.ppid(pid)
 	if pp <= 1 {
@@ -353,6 +361,9 @@ func (b *Broker) parkOne(ctx context.Context, pid int, kind string, mib int, for
 		unit = pi.Unit
 	}
 	e := parkEntry{PID: pid, Kind: kind, MiB: mib, Cmd: pi.Cmd, At: b.env.now(), Mode: "ram", For: forWhom, Prio: prio}
+	if strings.HasPrefix(why, "!!!") {
+		e.Warn = why
+	}
 	if disk {
 		e.Mode = "disk"
 	}

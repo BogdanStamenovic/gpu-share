@@ -202,11 +202,14 @@ func (b *Broker) ttl(l *jobLease) int {
 	return b.Cfg.Lease.TTLS
 }
 
+// leaseNeed: once a name's peak has been measured, it wins over the caller's
+// guess (plus 10%), in both directions. A guess is a guess; an overestimate
+// must not hold memory forever, nor an underestimate overflow the card.
 func (b *Broker) leaseNeed(r LeaseReq) int {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if n := b.learnedJob[r.Name]; n > r.MiB {
-		return n
+	if n := b.learnedJob[r.Name]; n > 0 {
+		return n + n/10
 	}
 	return r.MiB
 }

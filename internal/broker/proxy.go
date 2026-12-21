@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -344,6 +345,11 @@ func (s *Server) control(w http.ResponseWriter, r *http.Request) {
 		WaitS int    `json:"wait_s"`
 	}
 	path := strings.TrimPrefix(r.URL.Path, "/gpu-share/")
+	if mutating(path) && !loopbackPeer(r) {
+		log.Printf("refused %s %s from %s: lease and call endpoints are loopback only", r.Method, r.URL.Path, r.RemoteAddr)
+		jsonErr(w, http.StatusForbidden, "gpu-share: lease and call endpoints accept loopback clients only")
+		return
+	}
 	if path == "lease" {
 		s.lease(w, r)
 		return
@@ -415,4 +421,24 @@ func (s *Server) lease(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeJSON(w, g)
 	}
+}
+
+// mutating: endpoints that freeze, stop or restart processes, or run a
+// lease's stop_cmd / yield_url. The broker listens on 0.0.0.0:11434 so the
+// LAN and tailnet reach ollama through it, and archserver's input policy is
+// accept; without this check any of them could run a shell command here
+// (stop_cmd), restart any user unit, SIGTERM any of his processes, or make the
+// box POST anywhere (yield_url). Every legitimate caller (hotline-calld,
+// `gpu-share run`, gpu_share.py) is on this machine. Status and plan stay open.
+func mutating(path string) bool {
+	return path == "lease" || strings.HasPrefix(path, "lease/") || strings.HasPrefix(path, "call/")
+}
+
+func loopbackPeer(r *http.Request) bool {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return false
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
