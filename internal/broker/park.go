@@ -29,13 +29,17 @@ import (
 // finds its frozen processes again on the next start (LoadParked).
 
 type parkEntry struct {
-	ID    string    `json:"id"` // "" while seethis is still working: an intent
-	PID   int       `json:"pid"`
-	Kind  string    `json:"kind"` // "foreign" or "turbo"
-	Mode  string    `json:"mode"` // "ram" or "disk"
-	MiB   int       `json:"mib"`
-	Cmd   string    `json:"cmd"`
-	At    time.Time `json:"at"`
+	ID   string    `json:"id"` // "" while seethis is still working: an intent
+	PID  int       `json:"pid"`
+	Kind string    `json:"kind"` // "foreign" or "turbo"
+	Mode string    `json:"mode"` // "ram" or "disk"
+	MiB  int       `json:"mib"`
+	Cmd  string    `json:"cmd"`
+	At   time.Time `json:"at"`
+	// For: who it was parked for. "call" (or "" from before leases) is thawed
+	// when the call ends; anything else when its VRAM fits again.
+	For   string `json:"for,omitempty"`
+	Prio  int    `json:"prio,omitempty"`
 	fails int
 }
 
@@ -52,6 +56,9 @@ type parkEnv struct {
 	headroom func() int // MiB: MemAvailable + SwapFree
 	mainPID  func(unit string) int
 	now      func() time.Time
+	gpu      func(ctx context.Context) (GPU, error)
+	ppid     func(pid int) int
+	alive    func(pid int) bool
 }
 
 func defaultParkEnv() parkEnv {
@@ -64,6 +71,9 @@ func defaultParkEnv() parkEnv {
 		headroom: memHeadroomMiB,
 		mainPID:  userUnitMainPID,
 		now:      time.Now,
+		gpu:      QueryGPU,
+		ppid:     readPPID,
+		alive:    pidAlive,
 	}
 }
 
@@ -150,6 +160,17 @@ func (b *Broker) isParked(pid int) bool {
 	}
 	b.pmu.Lock()
 	defer b.pmu.Unlock()
+	return b.isParkedPMU(pid)
+}
+
+// isParkedLocked is isParked for a caller holding b.mu (b.pmu nests inside it).
+func (b *Broker) isParkedLocked(pid int) bool {
+	b.pmu.Lock()
+	defer b.pmu.Unlock()
+	return b.isParkedPMU(pid)
+}
+
+func (b *Broker) isParkedPMU(pid int) bool {
 	for _, e := range b.parked {
 		if e.PID == pid {
 			return true
@@ -174,7 +195,7 @@ func (b *Broker) SyncParking(ctx context.Context) {
 		b.episode = time.Time{}
 		b.capped = false
 		b.pmu.Unlock()
-		b.resumeAll(ctx, "call ended")
+		b.resumeReady(ctx)
 		return
 	}
 	if b.episode.IsZero() {
@@ -231,7 +252,7 @@ func (b *Broker) parkOthers(ctx context.Context) {
 		} else if why := b.notParkable(pid, mib); why != "" {
 			continue
 		}
-		b.parkOne(ctx, pid, kind, mib)
+		b.parkOne(ctx, pid, kind, mib, "call", 0)
 	}
 }
 
@@ -264,32 +285,74 @@ func (b *Broker) notParkable(pid, mib int) string {
 	return ""
 }
 
-func (b *Broker) chooseMode(mib int, kind string) (disk bool, why string) {
+// chooseMode picks RAM or disk, or refuses (skip) when neither is safe.
+//
+// Measured 2026-12-21 on the live harness: with swap full, a RAM checkpoint of
+// a 1.5 GB job ran into a global OOM, the driver call failed after 40 s and the
+// job was SIGKILLed. Parking is only worth doing if the job survives it, so:
+//   - Disk only for a process nobody waits on (parent is PID 1 or the systemd
+//     manager). A CRIU dump ends the original process even when it succeeds,
+//     so a waiting parent (a shell, a `gpu-share run` wrapper) sees its child
+//     die and acts on it.
+//   - A park for a lease or LLM load (not a call) is RAM only, and only with
+//     ram_margin_mib to spare: a lease can wait, the victim's work cannot be
+//     redone. A call may use the bare VRAM size, as before.
+func (b *Broker) chooseMode(pid, mib int, kind, forWhom string) (disk, skip bool, why string) {
+	forCall := forWhom == "call" || forWhom == ""
+	head := b.env.headroom()
+	roomy := head >= mib+b.Cfg.Park.RAMMarginMiB
+	orphan := b.reaped(pid)
 	switch {
 	case kind == "turbo":
 		// A dumped llama-server child looks like a crash to the broker.
-		return false, "turbo is always parked in RAM"
+		return false, false, "turbo is always parked in RAM"
+	case !forCall && !roomy:
+		return false, true, fmt.Sprintf("RAM headroom %d MiB < %d MiB + %d margin; a lease does not risk the job", head, mib, b.Cfg.Park.RAMMarginMiB)
+	case !forCall:
+		return false, false, fmt.Sprintf("lease park: RAM headroom %d MiB holds %d MiB + %d margin", head, mib, b.Cfg.Park.RAMMarginMiB)
 	case b.Cfg.Park.Mode == "ram":
-		return false, "mode=ram"
-	case b.Cfg.Park.Mode == "disk":
-		return true, "mode=disk"
+		return false, false, "mode=ram"
+	case b.Cfg.Park.Mode == "disk" && orphan:
+		return true, false, "mode=disk"
+	case roomy:
+		return false, false, fmt.Sprintf("RAM headroom %d MiB holds %d MiB + %d margin", head, mib, b.Cfg.Park.RAMMarginMiB)
+	case orphan:
+		return true, false, fmt.Sprintf("RAM headroom %d MiB < %d MiB + %d margin", head, mib, b.Cfg.Park.RAMMarginMiB)
+	case head >= mib:
+		return false, false, fmt.Sprintf("parent waits on it, so no disk; RAM headroom %d MiB holds the bare %d MiB", head, mib)
 	}
-	head := b.env.headroom()
-	if head >= mib+b.Cfg.Park.RAMMarginMiB {
-		return false, fmt.Sprintf("RAM headroom %d MiB holds %d MiB + %d margin", head, mib, b.Cfg.Park.RAMMarginMiB)
-	}
-	return true, fmt.Sprintf("RAM headroom %d MiB < %d MiB + %d margin", head, mib, b.Cfg.Park.RAMMarginMiB)
+	return false, true, fmt.Sprintf("parent waits on it (no disk) and RAM headroom %d MiB < %d MiB", head, mib)
 }
 
-func (b *Broker) parkOne(ctx context.Context, pid int, kind string, mib int) {
-	disk, why := b.chooseMode(mib, kind)
+// reaped: the process's parent is PID 1 or a systemd manager, so nothing
+// waits on it.
+func (b *Broker) reaped(pid int) bool {
+	pp := b.env.ppid(pid)
+	if pp <= 1 {
+		return true
+	}
+	pi, ok := b.env.proc(pp)
+	return ok && strings.HasPrefix(filepath.Base(strings.Fields(pi.Cmd + " x")[0]), "systemd")
+}
+
+func (b *Broker) parkOne(ctx context.Context, pid int, kind string, mib int, forWhom string, prio int) {
+	disk, skip, why := b.chooseMode(pid, mib, kind, forWhom)
 	pi, _ := b.env.proc(pid)
+	if skip {
+		msg := fmt.Sprintf("%s park %s pid %d (%d MiB) SKIPPED: %s", b.env.now().Format("15:04:05"), kind, pid, mib, why)
+		log.Print("park: " + msg)
+		b.pmu.Lock()
+		b.parkFailed[pid] = b.env.now()
+		b.pmu.Unlock()
+		b.note(msg)
+		return
+	}
 	unit := ""
 	if disk && strings.HasSuffix(pi.Unit, ".service") && b.env.mainPID(pi.Unit) == pid {
 		// Hibernate the unit, so seethis stops systemd restarting it.
 		unit = pi.Unit
 	}
-	e := parkEntry{PID: pid, Kind: kind, MiB: mib, Cmd: pi.Cmd, At: b.env.now(), Mode: "ram"}
+	e := parkEntry{PID: pid, Kind: kind, MiB: mib, Cmd: pi.Cmd, At: b.env.now(), Mode: "ram", For: forWhom, Prio: prio}
 	if disk {
 		e.Mode = "disk"
 	}
@@ -299,7 +362,7 @@ func (b *Broker) parkOne(ctx context.Context, pid int, kind string, mib int) {
 	b.pmu.Unlock()
 
 	r, err := b.Seethis.Park(ctx, pid, unit, disk)
-	if err != nil && disk && kind != "turbo" && b.env.headroom() >= mib {
+	if err != nil && disk && kind != "turbo" && b.env.headroom() >= mib { // disk is call-only, and a call may use the bare size
 		log.Printf("park: hibernate pid %d failed (%v); trying RAM park", pid, err)
 		e.Mode = "ram"
 		r, err = b.Seethis.Park(ctx, pid, "", false)
@@ -328,15 +391,81 @@ func (b *Broker) parkOne(ctx context.Context, pid int, kind string, mib int) {
 		return
 	}
 	msg := fmt.Sprintf("%s park %s pid %d (%d MiB, %s) via %s in %d ms: %s [%s]",
-		b.env.now().Format("15:04:05"), kind, pid, mib, short(pi.Cmd), e.Mode, r.OutMS, "live call", why)
+		b.env.now().Format("15:04:05"), kind, pid, mib, short(pi.Cmd), e.Mode, r.OutMS, forLabel(forWhom), why)
 	log.Print("park: " + msg)
 	b.note(msg)
+}
+
+func forLabel(f string) string {
+	if f == "call" || f == "" {
+		return "live call"
+	}
+	return f
+}
+
+// resumeReady runs when no call is up. What a call froze comes back at once,
+// as before leases. What a higher-class lease or LLM load froze comes back
+// when its VRAM fits again, highest class first, and never while a lease is
+// waiting or a load is being admitted (the room may be spoken for). The grace
+// after the last grant covers a load that has not allocated yet.
+func (b *Broker) resumeReady(ctx context.Context) {
+	b.pmu.Lock()
+	es := append([]parkEntry(nil), b.parked...)
+	b.pmu.Unlock()
+	var now, later []parkEntry
+	for _, e := range es {
+		if e.For == "call" || e.For == "" {
+			now = append(now, e)
+		} else {
+			later = append(later, e)
+		}
+	}
+	if len(now) > 0 {
+		b.resumeEntries(ctx, now, "call ended")
+	}
+	if len(later) == 0 {
+		return
+	}
+	b.mu.Lock()
+	busy := len(b.waiting) > 0
+	recent := b.env.now().Sub(b.lastAdmit) < time.Duration(b.Cfg.Lease.ResumeGraceS)*time.Second
+	b.mu.Unlock()
+	if busy || recent || !b.loadMu.TryLock() {
+		return
+	}
+	defer b.loadMu.Unlock()
+	g, err := b.env.gpu(ctx)
+	if err != nil {
+		return
+	}
+	sort.SliceStable(later, func(i, j int) bool {
+		if later[i].Prio != later[j].Prio {
+			return later[i].Prio > later[j].Prio
+		}
+		return later[i].At.Before(later[j].At)
+	})
+	free := g.FreeMiB() - b.Cfg.MarginMiB - b.pendingMiB(nil)
+	var go_ []parkEntry
+	for _, e := range later {
+		if e.MiB > free {
+			break // keep the order: a bigger, higher-class job is not overtaken
+		}
+		free -= e.MiB
+		go_ = append(go_, e)
+	}
+	if len(go_) > 0 {
+		b.resumeEntries(ctx, go_, "its VRAM fits again")
+	}
 }
 
 func (b *Broker) resumeAll(ctx context.Context, why string) {
 	b.pmu.Lock()
 	es := append([]parkEntry(nil), b.parked...)
 	b.pmu.Unlock()
+	b.resumeEntries(ctx, es, why)
+}
+
+func (b *Broker) resumeEntries(ctx context.Context, es []parkEntry, why string) {
 	if len(es) == 0 {
 		return
 	}
@@ -405,6 +534,7 @@ func (b *Broker) resumeAll(ctx context.Context, why string) {
 // has not heard about yet.
 func (b *Broker) Startup(ctx context.Context) {
 	b.LoadParked(ctx)
+	b.loadLearned()
 	b.pollCallHealth(ctx)
 }
 

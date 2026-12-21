@@ -341,11 +341,17 @@ func (s *Server) control(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Lease string `json:"lease"`
 		ID    string `json:"id"`
+		WaitS int    `json:"wait_s"`
+	}
+	path := strings.TrimPrefix(r.URL.Path, "/gpu-share/")
+	if path == "lease" {
+		s.lease(w, r)
+		return
 	}
 	if r.Method == "POST" {
 		json.NewDecoder(r.Body).Decode(&req)
 	}
-	switch strings.TrimPrefix(r.URL.Path, "/gpu-share/") {
+	switch path {
 	case "status":
 		writeJSON(w, s.B.Status(r.Context()))
 	case "plan":
@@ -361,7 +367,15 @@ func (s *Server) control(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, map[string]any{"target": t.Key(), "plan": p, "tenants": ts, "call_active": s.B.CallActive()})
 	case "call/begin":
-		writeJSON(w, s.B.CallBegin(req.ID))
+		writeJSON(w, s.B.CallBeginWait(req.ID, req.WaitS))
+	case "lease/renew":
+		if !s.B.LeaseRenew(req.Lease) {
+			jsonErr(w, 404, "no such lease (expired or reclaimed); lease again")
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true})
+	case "lease/release":
+		writeJSON(w, map[string]any{"ok": s.B.LeaseRelease(req.Lease, "released by client")})
 	case "call/renew":
 		if !s.B.CallRenew(req.Lease) {
 			jsonErr(w, 404, "no such lease (expired?); call begin again")
@@ -373,5 +387,32 @@ func (s *Server) control(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{"ok": true})
 	default:
 		jsonErr(w, 404, "unknown gpu-share endpoint")
+	}
+}
+
+// lease blocks until the job may load (200), cannot within wait_s (503 with
+// Retry-After), or the request is invalid (400).
+func (s *Server) lease(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "POST" {
+		jsonErr(w, 405, "POST a lease request")
+		return
+	}
+	var req LeaseReq
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		jsonErr(w, 400, "bad lease request: "+err.Error())
+		return
+	}
+	g, err := s.B.Lease(r.Context(), req)
+	var held *HeldError
+	switch {
+	case errors.As(err, &held):
+		w.Header().Set("Retry-After", "30")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		json.NewEncoder(w).Encode(map[string]any{"error": err.Error(), "reason": held.Reason, "retry_after": 30})
+	case err != nil:
+		jsonErr(w, 400, err.Error())
+	default:
+		writeJSON(w, g)
 	}
 }

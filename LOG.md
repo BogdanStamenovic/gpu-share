@@ -139,3 +139,28 @@ work is hibernated and resumed after the call. GPU only; RAM and CPU time later.
   from all of them, call or not).
 - Found: Chrome's --type=gpu-process is a CUDA app (105 MiB). Added min_mib 256 and
   never_exe so a call never freezes a browser.
+
+# 2026-12-21 gpu-share-f8: the whole GPU behind gpu-share (leases)
+
+Ask from Bogdan via hotline-80 (Discord 1584396349447737347, verified): "is gpu share fully
+wired up and is the full gpu behind gpu share? if not make it work like that." It was not:
+only ollama, the turbo llama-server, cvoiced and calls were brokered.
+
+- Inventory (Sonnet subagent read the source, I spot-checked): real GPU users outside the
+  broker are local-image (ComfyUI, up to 7.3 GiB, resident until stopped), hotlined's
+  Discord-voice Whisper (~1.5 GB), the morning-brief chain (news-sound, anchor-voice,
+  news-clips: a shared flock, invisible to gpu-share), fgc-matchwatch, roomsight (read-only
+  status check). Not GPU: voice-score (CPU onnx), anvil-circuits (ngspice), nl2cmd (-ngl 0),
+  use-computer whisper (cpu). Bench scripts in ~30 repos: covered by the catch-all.
+- Found on the way and shipped first as 00bcd42: hotlined was not in never_units, so a call
+  while he sat in a Discord voice channel would have frozen the Discord bridge.
+- Fixed a pre-existing flaky test (1/20): a background onCallStart wrote parked.json after
+  TempDir cleanup. Background goroutines are now tracked (Broker.bg).
+- First live run killed the victim job: box in global OOM (swap full, 16 Claude sessions),
+  the CUDA checkpoint of a 1.5 GB job failed after 40 s, SIGKILL. Also found that a disk
+  hibernate ends the original process, so a waiting parent (`gpu-share run`, a shell) sees
+  its child die; that hole also exists in the deployed call parking. Fixes: lease parks are
+  RAM-only with margin or not at all, disk only for orphaned processes, grant only after the
+  room is really free, a failed victim is skipped for a minute.
+- Second live run (small jobs): see README "Every GPU job goes through a lease". Passed.
+- hotline-80's rule for further live runs: MemAvailable >= jobs + 2 GiB, SwapFree >= 1 GiB.

@@ -27,6 +27,7 @@ type Broker struct {
 	env     parkEnv
 
 	loadMu sync.Mutex // one eviction+load at a time
+	bg     sync.WaitGroup
 
 	mu        sync.Mutex
 	inflight  map[string]int
@@ -36,6 +37,11 @@ type Broker struct {
 	healthIn  bool // hotline-calld says a call is up
 	callWake  chan struct{}
 	lastEvict []string
+
+	jobs       map[string]*jobLease // granted leases by id
+	waiting    map[string]int       // lease id -> class prio, while held
+	learnedJob map[string]int       // lease name -> peak MiB measured
+	lastAdmit  time.Time            // last lease grant or LLM admission
 
 	parkOp     sync.Mutex // one SyncParking/resume pass at a time
 	pmu        sync.Mutex // guards the fields below; never take b.mu while holding it
@@ -65,6 +71,7 @@ func New(cfg Config) *Broker {
 		inflight: map[string]int{}, lastUsed: map[string]time.Time{},
 		learned: map[string]int{}, leases: map[string]time.Time{},
 		callWake: make(chan struct{}),
+		jobs:     map[string]*jobLease{}, waiting: map[string]int{}, learnedJob: map[string]int{},
 	}
 }
 
@@ -93,7 +100,7 @@ func (b *Broker) wakeCallWaitersLocked() {
 
 // Snapshot gathers what holds VRAM right now.
 func (b *Broker) Snapshot(ctx context.Context) (GPU, []Tenant, error) {
-	g, err := QueryGPU(ctx)
+	g, err := b.env.gpu(ctx)
 	if err != nil {
 		return g, nil, err
 	}
@@ -103,11 +110,12 @@ func (b *Broker) Snapshot(ctx context.Context) (GPU, []Tenant, error) {
 	var ts []Tenant
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	known := map[int]bool{cvPID: cvPID > 0, pid: pid > 0}
 	if cvPID > 0 && g.Procs[cvPID] > 0 {
-		ts = append(ts, Tenant{Kind: "cvoiced", Name: "cvoiced", MiB: g.Procs[cvPID], CallUse: true})
+		ts = append(ts, Tenant{Kind: "cvoiced", Name: "cvoiced", MiB: g.Procs[cvPID], CallUse: true, Prio: prioCvoiced})
 	}
 	if prof != "" {
-		ts = append(ts, Tenant{Kind: "turbo", Name: prof, MiB: g.Procs[pid], Inflight: b.inflight["turbo:"+prof]})
+		ts = append(ts, Tenant{Kind: "turbo", Name: prof, MiB: g.Procs[pid], Inflight: b.inflight["turbo:"+prof], Prio: Classes["llm"]})
 	}
 	if psErr == nil {
 		for _, m := range ps {
@@ -115,9 +123,17 @@ func (b *Broker) Snapshot(ctx context.Context) (GPU, []Tenant, error) {
 				b.learned[m.Name] = int(m.Size >> 20)
 			}
 			ts = append(ts, Tenant{Kind: "ollama", Name: m.Name, MiB: int(m.SizeVRAM >> 20),
-				CallUse: b.Cfg.IsCallModel(m.Name), Inflight: b.inflight["ollama:"+m.Name]})
+				CallUse: b.Cfg.IsCallModel(m.Name), Inflight: b.inflight["ollama:"+m.Name], Prio: Classes["llm"]})
 		}
 	}
+	// Ollama's runners are never_units, so attribution skips them; frozen
+	// processes are off the GPU already.
+	for p := range g.Procs {
+		if b.isParkedLocked(p) {
+			known[p] = true
+		}
+	}
+	ts = append(ts, b.attributeLocked(g.Procs, known)...)
 	return g, ts, nil
 }
 
@@ -171,7 +187,8 @@ func (b *Broker) PlanFor(ctx context.Context, t Target) (Plan, []Tenant, error) 
 		return Plan{Reason: "already resident"}, ts, nil
 	}
 	in := PlanIn{TotalMiB: g.TotalMiB, UsedMiB: g.UsedMiB, MarginMiB: b.Cfg.MarginMiB, Tenants: ts,
-		CallActive: b.CallActive(), ReserveMiB: b.Cfg.Call.ReserveMiB, NeedMiB: b.need(t), TargetKey: t.Key()}
+		CallActive: b.CallActive(), ReserveMiB: b.Cfg.Call.ReserveMiB, NeedMiB: b.need(t), TargetKey: t.Key(),
+		PendingMiB: b.pendingMiB(ts)}
 	p := MakePlan(in)
 	// Only one llama-server runs at a time, so another profile must go even if
 	// the arithmetic says otherwise.
@@ -254,6 +271,9 @@ func (b *Broker) execute(ctx context.Context, p Plan, ts []Tenant, t Target) err
 		return nil
 	}
 	b.evict(ctx, p.Actions)
+	b.mu.Lock()
+	b.lastAdmit = b.env.now()
+	b.mu.Unlock()
 	if p.Short {
 		log.Printf("admit %s: %s; loading anyway (it may split onto the CPU)", t.Key(), p.Reason)
 	}
@@ -267,19 +287,26 @@ func (b *Broker) execute(ctx context.Context, p Plan, ts []Tenant, t Target) err
 
 // waitFree polls until the evicted tenants have actually released memory:
 // cvoiced restarts, and ollama unloads asynchronously.
-func (b *Broker) waitFree(ctx context.Context, need int) {
+func (b *Broker) waitFree(ctx context.Context, need int) bool {
 	deadline := time.Now().Add(time.Duration(b.Cfg.LoadWaitS) * time.Second)
-	for time.Now().Before(deadline) {
-		g, err := QueryGPU(ctx)
+	for {
+		g, err := b.env.gpu(ctx)
 		if err != nil || g.FreeMiB()-b.Cfg.MarginMiB >= need {
-			return
+			return true
+		}
+		if !time.Now().Before(deadline) {
+			log.Printf("waitFree: %d MiB not free after %ds", need, b.Cfg.LoadWaitS)
+			return false
 		}
 		time.Sleep(250 * time.Millisecond)
 	}
-	log.Printf("waitFree: %d MiB not free after %ds; proceeding", need, b.Cfg.LoadWaitS)
 }
 
 func (b *Broker) evict(ctx context.Context, acts []Action) {
+	b.evictFor(ctx, acts, "an LLM load")
+}
+
+func (b *Broker) evictFor(ctx context.Context, acts []Action, forWhom string) {
 	for _, a := range acts {
 		t := a.Evict
 		var err error
@@ -293,6 +320,8 @@ func (b *Broker) evict(ctx context.Context, acts []Action) {
 		case "ollama":
 			err = b.Ollama.Unload(ctx, t.Name)
 			how = "keep_alive=0"
+		case "lease", "unleased":
+			how, err = b.reclaimJob(ctx, t, forWhom)
 		}
 		msg := fmt.Sprintf("%s %s:%s (%d MiB) via %s: %s", time.Now().Format("15:04:05"), t.Kind, t.Name, t.MiB, how, a.Reason)
 		if err != nil {
@@ -327,6 +356,8 @@ type Lease struct {
 	TTLS     int    `json:"ttl_s"`
 	Evicting bool   `json:"evicting"`
 	Plan     *Plan  `json:"plan,omitempty"`
+	// Ready: only with wait_s; the room was made before this returned.
+	Ready bool `json:"ready,omitempty"`
 }
 
 // CallBegin registers a call and frees its reserve in the background. It
@@ -350,7 +381,34 @@ func (b *Broker) CallBegin(id string) Lease {
 		l.Plan = &p
 		l.Evicting = len(p.Actions) > 0
 	}
-	go b.onCallStart()
+	b.goBg(b.onCallStart)
+	return l
+}
+
+// CallBeginWait is CallBegin that, with waitS > 0, returns only once the room
+// has been made (parking and evictions done) or waitS has passed. Opt-in: a
+// caller that must never wait passes 0.
+func (b *Broker) CallBeginWait(id string, waitS int) Lease {
+	if waitS <= 0 {
+		return b.CallBegin(id)
+	}
+	if id == "" {
+		id = newID()
+	}
+	ttl := time.Duration(b.Cfg.Call.LeaseTTLS) * time.Second
+	b.mu.Lock()
+	b.leases[id] = time.Now().Add(ttl)
+	b.wakeCallWaitersLocked()
+	b.mu.Unlock()
+	log.Printf("call: begin %s (waiting up to %ds for room)", id, waitS)
+	l := Lease{ID: id, TTLS: b.Cfg.Call.LeaseTTLS}
+	done := make(chan struct{})
+	b.goBg(func() { b.onCallStart(); close(done) })
+	select {
+	case <-done:
+		l.Ready = true
+	case <-time.After(time.Duration(waitS) * time.Second):
+	}
 	return l
 }
 
@@ -361,6 +419,15 @@ func (b *Broker) callPlan(ctx context.Context) (Plan, error) {
 	}
 	return MakePlan(PlanIn{TotalMiB: g.TotalMiB, UsedMiB: g.UsedMiB, MarginMiB: b.Cfg.MarginMiB, Tenants: ts,
 		CallActive: true, ReserveMiB: b.Cfg.Call.ReserveMiB, ForCall: true, EvictInflight: b.Cfg.Call.EvictInflight}), nil
+}
+
+// goBg runs f in the background, tracked so tests (and shutdown) can wait for it.
+func (b *Broker) goBg(f func()) {
+	b.bg.Add(1)
+	go func() {
+		defer b.bg.Done()
+		f()
+	}()
 }
 
 // onCallStart freezes other GPU users first (their VRAM then no longer
@@ -398,11 +465,11 @@ func (b *Broker) CallEnd(id string) {
 	b.wakeCallWaitersLocked()
 	b.mu.Unlock()
 	log.Printf("call: end %s", id)
-	go func() {
+	b.goBg(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
 		b.SyncParking(ctx)
-	}()
+	})
 }
 
 // --- the feedback loop ---
@@ -423,6 +490,8 @@ func (b *Broker) Reconcile(ctx context.Context) {
 		case <-tick.C:
 		}
 		b.pollCallHealth(ctx)
+		b.reapLeases()
+		b.observeLeases(ctx)
 		b.SyncParking(ctx)
 		b.stopIdleTurbo()
 		b.fixSplit(ctx)
@@ -472,7 +541,7 @@ func (b *Broker) pollCallHealth(ctx context.Context) {
 	if changed {
 		log.Printf("call: health says in_call=%v (lease held: %v)", in, hadLease)
 		if in && !hadLease {
-			go b.onCallStart()
+			b.goBg(b.onCallStart)
 		}
 	}
 }
@@ -554,6 +623,14 @@ func (b *Broker) Status(ctx context.Context) map[string]any {
 		"turbo":            map[string]any{"profile": prof, "pid": pid},
 		"recent_evictions": append([]string(nil), b.lastEvict...),
 	}
+	var jl []*jobLease
+	for _, l := range b.jobs {
+		c := *l
+		jl = append(jl, &c)
+	}
+	sort.Slice(jl, func(i, j int) bool { return jl[i].Granted.Before(jl[j].Granted) })
+	st["leases"] = jl
+	st["leases_waiting"] = len(b.waiting)
 	b.mu.Unlock()
 	b.pmu.Lock()
 	st["parked"] = append([]parkEntry(nil), b.parked...)

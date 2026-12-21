@@ -12,6 +12,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strings"
@@ -32,12 +33,23 @@ usage:
   gpu-share call renew LEASE
   gpu-share call end LEASE
   gpu-share config                print the effective config as JSON
+  gpu-share run [opts] -- CMD...  run CMD under a GPU lease bound to it; released when it exits
+      --mib N        VRAM estimate (required; the broker learns the real peak per --name)
+      --class C      interactive | llm | batch (default batch)
+      --name X       lease name (default: CMD's basename)
+      --wait S       seconds to wait for room (default: broker's, 120)
+      --reclaim R    park (default) | stop | none: how the broker may take the room back
+      --cpu-ok       if refused, run CMD anyway with CUDA_VISIBLE_DEVICES= and GPU_SHARE_DENIED=1
+  gpu-share lease acquire --name X --mib N [--class C] [--pid P] [--reclaim R]
+                  [--yield-url U] [--stop-cmd S] [--unit U] [--wait S]
+  gpu-share lease renew|release LEASE
 
 flags (before the command):
   -config PATH   default ~/.config/gpu-share/config.json (missing file = built-in defaults)
   -url URL       broker to talk to for client commands (default from config listen)
 
-exit codes: 0 ok, 1 runtime failure, 2 usage error
+exit codes: 0 ok, 1 runtime failure, 2 usage error, 75 no GPU room within --wait
+(run: otherwise CMD's own exit code)
 `
 
 func main() {
@@ -114,6 +126,10 @@ func main() {
 	case "config":
 		out, _ := json.MarshalIndent(cfg, "", "  ")
 		fmt.Println(string(out))
+	case "run":
+		os.Exit(run(base, args[1:]))
+	case "lease":
+		os.Exit(leaseCmd(base, args[1:]))
 	default:
 		die2("unknown command " + args[0])
 	}
@@ -175,4 +191,178 @@ func serve(cfg broker.Config) int {
 		return 1
 	}
 	return 0
+}
+
+type leaseFlags struct {
+	req   broker.LeaseReq
+	cpuOK bool
+	fs    *flag.FlagSet
+}
+
+func newLeaseFlags(name string) *leaseFlags {
+	lf := &leaseFlags{fs: flag.NewFlagSet(name, flag.ContinueOnError)}
+	lf.fs.Usage = func() { fmt.Fprint(os.Stderr, usage) }
+	lf.fs.IntVar(&lf.req.MiB, "mib", 0, "")
+	lf.fs.StringVar(&lf.req.Class, "class", "batch", "")
+	lf.fs.StringVar(&lf.req.Name, "name", "", "")
+	lf.fs.IntVar(&lf.req.WaitS, "wait", 0, "")
+	lf.fs.StringVar(&lf.req.Reclaim, "reclaim", "", "")
+	return lf
+}
+
+// postLease asks for room. The HTTP timeout sits above the wait, which the
+// broker enforces.
+func postLease(base string, req broker.LeaseReq) (broker.LeaseGrant, int, string, error) {
+	body, _ := json.Marshal(req)
+	wait := req.WaitS
+	if wait <= 0 {
+		wait = 3600
+	}
+	hc := &http.Client{Timeout: time.Duration(wait+30) * time.Second}
+	resp, err := hc.Post(base+"/gpu-share/lease", "application/json", bytes.NewReader(body))
+	if err != nil {
+		return broker.LeaseGrant{}, 0, "", err
+	}
+	defer resp.Body.Close()
+	data, _ := io.ReadAll(resp.Body)
+	var g broker.LeaseGrant
+	if resp.StatusCode == 200 {
+		err = json.Unmarshal(data, &g)
+		return g, 200, "", err
+	}
+	var e struct {
+		Error  string `json:"error"`
+		Reason string `json:"reason"`
+	}
+	json.Unmarshal(data, &e)
+	msg := e.Reason
+	if msg == "" {
+		msg = e.Error
+	}
+	return g, resp.StatusCode, msg, nil
+}
+
+func release(base, id string) {
+	body, _ := json.Marshal(map[string]string{"lease": id})
+	hc := &http.Client{Timeout: 5 * time.Second}
+	if resp, err := hc.Post(base+"/gpu-share/lease/release", "application/json", bytes.NewReader(body)); err == nil {
+		resp.Body.Close()
+	}
+}
+
+func run(base string, argv []string) int {
+	lf := newLeaseFlags("run")
+	lf.fs.BoolVar(&lf.cpuOK, "cpu-ok", false, "")
+	if err := lf.fs.Parse(argv); err != nil {
+		return 2
+	}
+	cmdv := lf.fs.Args()
+	if len(cmdv) == 0 {
+		die2("run needs -- CMD")
+	}
+	if lf.req.MiB <= 0 {
+		die2("run needs --mib (a VRAM estimate)")
+	}
+	if lf.req.Name == "" {
+		lf.req.Name = filepath.Base(cmdv[0])
+	}
+	// The lease is bound to this wrapper's pid: the broker attributes the
+	// child tree's VRAM to it, and a kill -9 of the wrapper ends the lease.
+	lf.req.PID = os.Getpid()
+	env := os.Environ()
+	lease := ""
+	if os.Getenv("GPU_SHARE_LEASE") != "" {
+		// Already inside a lease (a leased script calling another): do not
+		// ask twice for the same memory.
+	} else {
+		g, code, why, err := postLease(base, lf.req)
+		switch {
+		case err != nil:
+			fmt.Fprintf(os.Stderr, "gpu-share run: broker not reachable (%v); running %s unmanaged\n", err, lf.req.Name)
+		case code == 200:
+			lease = g.ID
+			env = append(env, "GPU_SHARE_LEASE="+g.ID)
+		case code == 503 && lf.cpuOK:
+			fmt.Fprintf(os.Stderr, "gpu-share run: no GPU room (%s); running %s on the CPU\n", why, lf.req.Name)
+			env = append(env, "CUDA_VISIBLE_DEVICES=", "GPU_SHARE_DENIED=1")
+		case code == 503:
+			fmt.Fprintf(os.Stderr, "gpu-share run: no GPU room within the wait: %s\n", why)
+			return 75
+		default:
+			fmt.Fprintf(os.Stderr, "gpu-share run: lease refused (HTTP %d): %s\n", code, why)
+			return 2
+		}
+	}
+	c := exec.Command(cmdv[0], cmdv[1:]...)
+	c.Stdin, c.Stdout, c.Stderr, c.Env = os.Stdin, os.Stdout, os.Stderr, env
+	if err := c.Start(); err != nil {
+		if lease != "" {
+			release(base, lease)
+		}
+		fmt.Fprintln(os.Stderr, "gpu-share run:", err)
+		return 127
+	}
+	sigs := make(chan os.Signal, 4)
+	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	go func() {
+		for s := range sigs {
+			c.Process.Signal(s)
+		}
+	}()
+	err := c.Wait()
+	signal.Stop(sigs)
+	if lease != "" {
+		release(base, lease)
+	}
+	if ee, ok := err.(*exec.ExitError); ok {
+		if ws, ok := ee.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+			return 128 + int(ws.Signal())
+		}
+		return ee.ExitCode()
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "gpu-share run:", err)
+		return 1
+	}
+	return 0
+}
+
+func leaseCmd(base string, argv []string) int {
+	if len(argv) == 0 {
+		die2("lease acquire|renew|release")
+	}
+	switch argv[0] {
+	case "renew", "release":
+		if len(argv) != 2 {
+			die2("lease " + argv[0] + " needs LEASE")
+		}
+		body, _ := json.Marshal(map[string]string{"lease": argv[1]})
+		return client("POST", base+"/gpu-share/lease/"+argv[0], body)
+	case "acquire":
+		lf := newLeaseFlags("lease acquire")
+		lf.fs.IntVar(&lf.req.PID, "pid", 0, "")
+		lf.fs.StringVar(&lf.req.YieldURL, "yield-url", "", "")
+		lf.fs.StringVar(&lf.req.StopCmd, "stop-cmd", "", "")
+		lf.fs.StringVar(&lf.req.Unit, "unit", "", "")
+		if err := lf.fs.Parse(argv[1:]); err != nil {
+			return 2
+		}
+		g, code, why, err := postLease(base, lf.req)
+		switch {
+		case err != nil:
+			fmt.Fprintln(os.Stderr, "gpu-share: broker not reachable:", err)
+			return 1
+		case code == 503:
+			fmt.Fprintln(os.Stderr, "gpu-share: no GPU room within the wait:", why)
+			return 75
+		case code != 200:
+			fmt.Fprintf(os.Stderr, "gpu-share: lease refused (HTTP %d): %s\n", code, why)
+			return 2
+		}
+		out, _ := json.MarshalIndent(g, "", "  ")
+		fmt.Println(string(out))
+		return 0
+	}
+	die2("lease acquire|renew|release")
+	return 2
 }

@@ -20,12 +20,13 @@ type fakeSeethis struct {
 	recs     map[string]*ParkRec
 	n        int
 	failDisk bool
-	dead     map[int]bool // processes that died while frozen
+	dead     map[int]bool // processes that died (while frozen, or a leased pid exiting)
+	ppids    map[int]int  // pid -> parent, for lease process-tree attribution
 	calls    []string
 }
 
 func newFake(gpu map[int]int) *fakeSeethis {
-	return &fakeSeethis{gpu: gpu, recs: map[string]*ParkRec{}, dead: map[int]bool{}}
+	return &fakeSeethis{gpu: gpu, recs: map[string]*ParkRec{}, dead: map[int]bool{}, ppids: map[int]int{}}
 }
 
 func (f *fakeSeethis) Park(_ context.Context, pid int, unit string, disk bool) (ParkRec, error) {
@@ -83,6 +84,28 @@ func (f *fakeSeethis) Live(context.Context) ([]ParkRec, error) {
 	return out, nil
 }
 
+// gpuState is the fake nvidia-smi as a whole card: 8188 MiB, used = sum of procs.
+func (f *fakeSeethis) gpuState(ctx context.Context) (GPU, error) {
+	p, _ := f.procs(ctx)
+	g := GPU{TotalMiB: 8188, Procs: p}
+	for _, m := range p {
+		g.UsedMiB += m
+	}
+	return g, nil
+}
+
+func (f *fakeSeethis) parent(pid int) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.ppids[pid]
+}
+
+func (f *fakeSeethis) isDead(pid int) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.dead[pid]
+}
+
 func (f *fakeSeethis) procs(context.Context) (map[int]int, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -113,8 +136,13 @@ func testBroker(t *testing.T, f *fakeSeethis, dir string, ck *clock) *Broker {
 	cfg.StateDir = dir
 	cfg.Call.HealthURL = ""
 	cfg.Park.MaxS = 600
+	cfg.Ollama = "http://127.0.0.1:1" // hermetic: no real ollama or cvoiced
+	cfg.Cvoice.URL = "http://127.0.0.1:1"
+	cfg.Cvoice.Unit = "gpu-share-test-nonexistent.service"
 	b := New(cfg)
 	b.Seethis = f
+	// Background call passes write parked.json; let them finish before TempDir cleanup.
+	t.Cleanup(b.bg.Wait)
 	units := map[int]procInfo{
 		pidJob:    {UID: os.Getuid(), Unit: "tmux-spawn-x.scope", Cmd: "python train.py"},
 		pidCvoice: {UID: os.Getuid(), Unit: "cvoiced.service", Cmd: "cvoiced"},
@@ -130,6 +158,9 @@ func testBroker(t *testing.T, f *fakeSeethis, dir string, ck *clock) *Broker {
 		headroom: func() int { return 16000 },
 		mainPID:  func(string) int { return 0 },
 		now:      ck.now,
+		gpu:      f.gpuState,
+		ppid:     func(pid int) int { return f.parent(pid) },
+		alive:    func(pid int) bool { return !f.isDead(pid) },
 	}
 	return b
 }

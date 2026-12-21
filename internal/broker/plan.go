@@ -7,12 +7,32 @@ import (
 
 // Tenant is anything holding VRAM that the broker can make let go.
 type Tenant struct {
-	Kind     string `json:"kind"` // "ollama", "turbo", "cvoiced"
+	Kind     string `json:"kind"` // "ollama", "turbo", "cvoiced", "lease", "unleased"
 	Name     string `json:"name"`
 	MiB      int    `json:"mib"`
 	CallUse  bool   `json:"call_use"` // part of a live call's budget (cvoiced, bge-m3)
 	Inflight int    `json:"inflight"`
+	// Prio orders who may reclaim whom (see Classes). Jobs ("lease",
+	// "unleased") yield only to a strictly higher class.
+	Prio    int    `json:"prio"`
+	Class   string `json:"class,omitempty"`
+	Reclaim string `json:"reclaim,omitempty"` // jobs: park, stop, yield, restart, none
+	Lease   string `json:"lease,omitempty"`
+	PIDs    []int  `json:"pids,omitempty"`
+	pidMiB  map[int]int
 }
+
+// Classes, highest first. A request may reclaim a job only of a strictly lower
+// class; equal classes wait for each other and never preempt. Idle reloadable
+// tenants (cvoiced, an idle ollama model, an idle llama-server) cost a reload
+// of a few seconds, so any admitted load may evict them, as before leases.
+// "unleased" (a CUDA process nobody declared) ranks just under the class named
+// by lease.unleased_yields_to.
+var Classes = map[string]int{"call": 100, "interactive": 70, "llm": 50, "batch": 20}
+
+const prioCvoiced = 5
+
+func isJob(t Tenant) bool { return t.Kind == "lease" || t.Kind == "unleased" }
 
 type Action struct {
 	Evict  Tenant `json:"evict"`
@@ -26,6 +46,8 @@ type PlanIn struct {
 	ReserveMiB                   int
 	// For a load: what it needs. For a call begin: Need is ignored.
 	NeedMiB       int
+	ReqPrio       int    // class of the requester; 0 means an LLM load
+	PendingMiB    int    // granted to leases that have not finished loading yet
 	TargetKey     string // Kind+":"+Name of the thing being loaded, never evicted
 	ForCall       bool   // planning a call's reservation rather than an LLM load
 	EvictInflight bool   // only consulted when ForCall
@@ -54,8 +76,14 @@ func key(t Tenant) string { return t.Kind + ":" + t.Name }
 //     beside it is held, not split, until hang-up.
 //   - An LLM load never interrupts another LLM's in-flight request; a call may.
 //   - Idle tenants go before busy ones, larger before smaller.
+//   - A job (leased or unleased) is reclaimed only by a strictly higher class,
+//     lowest class first. Calls do not plan jobs: parking freezes them first.
 func MakePlan(in PlanIn) Plan {
-	free := in.TotalMiB - in.UsedMiB - in.MarginMiB
+	req := in.ReqPrio
+	if req == 0 {
+		req = Classes["llm"]
+	}
+	free := in.TotalMiB - in.UsedMiB - in.MarginMiB - in.PendingMiB
 	callUsed := 0
 	for _, t := range in.Tenants {
 		if t.CallUse && in.CallActive {
@@ -91,7 +119,11 @@ func MakePlan(in PlanIn) Plan {
 		if in.CallActive && t.CallUse {
 			continue
 		}
-		if t.Inflight > 0 && !(in.ForCall && in.EvictInflight) {
+		if isJob(t) {
+			if in.ForCall || t.Reclaim == "none" || t.Prio >= req {
+				continue
+			}
+		} else if t.Inflight > 0 && !(in.ForCall && in.EvictInflight) {
 			continue
 		}
 		cands = append(cands, t)
@@ -100,15 +132,21 @@ func MakePlan(in PlanIn) Plan {
 		if t.Kind == "cvoiced" {
 			return 0 // cheapest to bring back: ~6 s, and calls warm it at ring time anyway
 		}
+		if isJob(t) {
+			return 2 // a job is never idle: parking it pauses real work
+		}
 		if t.Inflight == 0 {
 			return 1
 		}
-		return 2
+		return 3
 	}
 	sort.SliceStable(cands, func(i, j int) bool {
 		ri, rj := rank(cands[i]), rank(cands[j])
 		if ri != rj {
 			return ri < rj
+		}
+		if cands[i].Prio != cands[j].Prio {
+			return cands[i].Prio < cands[j].Prio
 		}
 		return cands[i].MiB > cands[j].MiB
 	})
@@ -117,6 +155,9 @@ func MakePlan(in PlanIn) Plan {
 			break
 		}
 		why := "LLM load needs the room"
+		if in.ReqPrio != 0 && !in.ForCall {
+			why = "a higher-class lease needs the room"
+		}
 		if in.ForCall {
 			why = "live call needs the room"
 		}

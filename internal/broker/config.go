@@ -44,9 +44,26 @@ type Config struct {
 	Models   map[string]string  `json:"models"`
 	Profiles map[string]Profile `json:"profiles"`
 
-	Cvoice Cvoice `json:"cvoice"`
-	Call   Call   `json:"call"`
-	Park   Park   `json:"park"`
+	Cvoice Cvoice   `json:"cvoice"`
+	Call   Call     `json:"call"`
+	Park   Park     `json:"park"`
+	Lease  LeaseCfg `json:"lease"`
+}
+
+// LeaseCfg: jobs other than ollama/turbo/cvoiced ask for room through
+// POST /gpu-share/lease; see lease.go.
+type LeaseCfg struct {
+	DefaultWaitS int `json:"default_wait_s"`
+	MaxWaitS     int `json:"max_wait_s"`
+	TTLS         int `json:"ttl_s"` // leases without a pid must renew within this
+	// LoadGraceS: a fresh lease's not-yet-allocated VRAM counts as used this long.
+	LoadGraceS int `json:"load_grace_s"`
+	// ResumeGraceS: nothing parked by a lease is thawed this soon after a grant.
+	ResumeGraceS int `json:"resume_grace_s"`
+	// UnleasedYieldsTo: the lowest class that may freeze a CUDA process nobody
+	// leased. "interactive" (default): only something a person is waiting on,
+	// and calls; an ordinary LLM request may not freeze his ad-hoc jobs.
+	UnleasedYieldsTo string `json:"unleased_yields_to"`
 }
 
 // Park: during a call, freeze every other GPU user with seethis and thaw it
@@ -161,6 +178,8 @@ func Default() Config {
 			MinMiB:   256,
 			Turbo:    true,
 		},
+		Lease: LeaseCfg{DefaultWaitS: 120, MaxWaitS: 3600, TTLS: 90, LoadGraceS: 120, ResumeGraceS: 20,
+			UnleasedYieldsTo: "interactive"},
 	}
 }
 
@@ -185,6 +204,9 @@ func Load(path string) (Config, error) {
 	case "auto", "ram", "disk":
 	default:
 		return c, fmt.Errorf("park.mode %q: want auto, ram or disk", c.Park.Mode)
+	}
+	if _, ok := Classes[c.Lease.UnleasedYieldsTo]; !ok {
+		return c, fmt.Errorf("lease.unleased_yields_to %q: want call, interactive, llm or batch", c.Lease.UnleasedYieldsTo)
 	}
 	for name, prof := range c.Models {
 		if _, ok := c.Profiles[prof]; !ok {

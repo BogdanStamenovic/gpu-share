@@ -2,8 +2,10 @@
 
 A small HTTP broker that sits on ollama's port and decides who gets the one 8 GB
 GPU. It makes cvoiced (the TTS daemon) give its VRAM back before an LLM loads,
-keeps the card free for live phone calls, and serves selected models through the
-turbo3 llama.cpp fork so they get a 262k context.
+keeps the card free for live phone calls, serves selected models through the
+turbo3 llama.cpp fork so they get a 262k context, and, since 2026-12-21, admits
+every other GPU job through a lease (`gpu-share run`, `gpu_share.py`). A CUDA
+process that took no lease still shows up, as an "unleased" tenant it can park.
 
 ## Why it exists
 
@@ -108,6 +110,11 @@ after hang-up.
   when RAM can hold the bare VRAM; if neither fits, the job keeps running and the
   failure is logged. `mode: ram` or `mode: disk` forces one. The llama-server
   child is never dumped to disk: its exit would look like a crash to the broker.
+- **Disk only for a process nobody waits on** (since 2026-12-21). A CRIU dump
+  ends the original process even when it succeeds, so a parent waiting on it (a
+  shell, a `gpu-share run` wrapper, a worker pool) sees its child die. Disk is
+  used only when the parent is PID 1 or a systemd manager; otherwise RAM, if RAM
+  holds the bare VRAM, or the job keeps running and the skip is logged.
 - **Correctness, measured.** A deterministic torch job writes a checksum chain
   every 0.2 s; `bench/park/verify.py` recomputes it on the CPU. Every run
   (RAM and disk, 1.4 and 4.1 GB, a broker kill -9 in between, the cap) came back
@@ -126,6 +133,73 @@ after hang-up.
   reporting a call, restart, job stays frozen, call ends, job resumes intact.
   A clean stop (SIGTERM: `systemctl stop`, `ownbox update`, `ownbox remove`)
   resumes everything first, so removing gpu-share cannot strand a frozen job.
+
+### Every GPU job goes through a lease
+
+Before 2026-12-21 the broker managed ollama, its llama-server and cvoiced, and
+learned about anything else only when a call froze it. Now a job asks first:
+
+```sh
+gpu-share run --mib 1700 --class batch --name news-clips -- news-clips render …
+```
+
+```python
+from gpu_share import gpu_lease          # client/python/gpu_share.py, vendored
+with gpu_lease("news-clips", mib=1700, cls="batch") as lease:
+    model = WhisperModel(..., device=lease.device)
+```
+
+- **Classes.** `call` 100 (call/begin) > `interactive` 70 (someone is waiting)
+  > `llm` 50 (ollama and llama-server loads, implicit) > `batch` 20. A request
+  may reclaim a job only of a **strictly lower** class; equal classes wait for
+  each other and never preempt. Idle reloadable tenants (cvoiced, an idle ollama
+  model, an idle llama-server) cost a few seconds' reload, so any admitted load
+  may still evict them, as before.
+- **Unleased.** Any CUDA process of this uid that no lease covers, at least
+  `park.min_mib`, not in `never_units`/`never_exe`, is tenant `unleased`, ranked
+  just under `lease.unleased_yields_to` (default `interactive`: only something a
+  person is waiting on, or a call, may freeze his ad-hoc jobs; an ordinary LLM
+  request may not). Nothing escapes `gpu-share status`.
+- **How room is taken back**, per lease (`reclaim`): `park` (default; seethis,
+  resumed later), `stop` (`stop_cmd` or SIGTERM: for servers that reload, like
+  ComfyUI), `yield` (POST `yield_url`, the cvoiced pattern), `restart` (a
+  stateless unit), `none` (never reclaimed; only calls can freeze it). Unleased
+  jobs are parked. Nothing is killed for good.
+- **Parks for a lease are RAM-only** and need the job's VRAM plus
+  `park.ram_margin_mib` free in RAM; otherwise the victim keeps running and the
+  requester waits. Measured why: the first live run, with swap full, ended in a
+  global OOM; the CUDA checkpoint failed after 40 s and the job was SIGKILLed. A
+  lease can wait; the victim's lost work cannot be redone.
+- **A lease is granted only when the room is really free** (`waitFree`), and a
+  victim whose park failed is not planned on again for a minute.
+- **Resume.** What a call froze is thawed when the call ends, as before. What a
+  lease or LLM load froze is thawed when its VRAM fits again, highest class
+  first, never while a lease is waiting, and not within `resume_grace_s` (20 s)
+  of the last admission, which covers a load that has not allocated yet.
+- **Lifetime.** A lease is bound to a pid and ends with it (checked every 5 s),
+  so a client cannot forget to release it. Without a pid it must renew within
+  `ttl_s` (90 s). VRAM is attributed through the process tree, so a worker
+  subprocess counts against its parent's lease.
+- **VRAM estimate.** The caller's `mib` is a first guess. The broker samples
+  the tree every tick and keeps the peak per lease name in
+  `state_dir/learned-leases.json`; the next lease reserves max(asked, learned).
+  Until a fresh lease's process has allocated (`load_grace_s`, 120 s), its
+  reservation counts as used, so two back-to-back grants cannot share the same
+  free memory.
+- **Degrades.** Broker down or older than leases: the client proceeds unmanaged
+  and says so once. No room within `wait_s`: `gpu-share run` exits 75, or with
+  `--cpu-ok` runs the command with `CUDA_VISIBLE_DEVICES=` and
+  `GPU_SHARE_DENIED=1`; the Python helper raises `GpuDenied`, or with
+  `cpu_ok=True` returns `device="cpu"`. Inside a lease (`GPU_SHARE_LEASE` set)
+  nested clients do not ask again.
+
+Measured live 2026-12-21 (side-port broker, `bench/lease/run.sh`): a batch job
+under `gpu-share run` (710 MiB) and a bare unleased job (610 MiB) on the card; an
+interactive lease for 7000 MiB through `gpu_share.py` was granted in 2.83 s after
+parking both, the batch one first (lowest class), in RAM (1.46 s and 0.53 s out).
+After the interactive job exited, both resumed 4.3 s later (0.41 s and 0.37 s
+back); the batch job's checksum chain over 900 steps came back contiguous and
+matching. The interactive job's measured peak was 6108 MiB.
 
 ### The turbo3 fork, measured
 
@@ -180,6 +254,8 @@ gpu-share status                    # tenants, VRAM, leases, frozen jobs ("parke
 gpu-share plan piccolo-gorgone:9b   # dry run: what that load would evict
 gpu-share args piccolo-gorgone:9b   # the llama-server command line it would run
 gpu-share call begin|renew|end      # the call lease, by hand
+gpu-share run --mib N [--class C] -- CMD   # run CMD under a job lease (exit 75: no room)
+gpu-share lease acquire|renew|release      # a job lease, by hand (daemons)
 gpu-share config                    # effective config (file overrides built-in defaults)
 gpu-share-frontdoor status|on|off [--dry-run]
 ```
@@ -189,12 +265,24 @@ Call lease contract (used by hotline-calld):
 | Request | Response |
 |---|---|
 | `POST /gpu-share/call/begin {"id":"…"}` | `{"lease","ttl_s":90,"evicting",plan}`, at once (~50 ms); evictions run in the background |
+| `POST /gpu-share/call/begin {"id":"…","wait_s":N}` | the same, but returns once parking and evictions are done (`"ready":true`) or after N s |
 | `POST /gpu-share/call/renew {"lease"}` | `{"ok":true}`, or 404 if expired (begin again) |
 | `POST /gpu-share/call/end {"lease"}` | `{"ok":true}`; held loads proceed |
 
 Renew every 30 s. As a backstop, the broker polls `127.0.0.1:8792/health`
 (`voice_legs`, `inbound.inCall`; not `active_calls`, see above), so a call
 without a lease is still protected and a crashed calld's lease expires after 90 s.
+
+Job lease contract (everything that is not a call, ollama or the llama-server):
+
+| Request | Response |
+|---|---|
+| `POST /gpu-share/lease {"name","mib","class","pid","reclaim","yield_url","stop_cmd","unit","wait_s"}` | 200 `{"lease","need_mib",plan}` once there is room; 503 `{"reason","retry_after":30}` after `wait_s` (default 120, max 3600); 400 on a bad request |
+| `POST /gpu-share/lease/renew {"lease"}` | only for a lease without a pid |
+| `POST /gpu-share/lease/release {"lease"}` | `{"ok"}`; a pid-bound lease is also released when the pid exits |
+
+`lease` config: `default_wait_s` 120, `max_wait_s` 3600, `ttl_s` 90,
+`load_grace_s` 120, `resume_grace_s` 20, `unleased_yields_to` interactive.
 
 Parking config (`park` in config.json, defaults shown by `gpu-share config`):
 
@@ -207,7 +295,7 @@ Parking config (`park` in config.json, defaults shown by `gpu-share config`):
 | `max_s` | 3600 | cap per call episode |
 | `timeout_s` | 10 | how long a park waits for in-flight CUDA work |
 | `min_mib` | 256 | smaller GPU users are left running |
-| `never_units` | cvoiced, hotline-calld, ollama, gpu-share | never frozen |
+| `never_units` | cvoiced, hotline-calld, ollama, gpu-share, hotlined, hotline-ios, hotline-sipprobe | never frozen |
 | `never_exe` | chrome, chromium, firefox, gnome-shell, Xwayland, Xorg | never frozen |
 | `turbo` | true | freeze a busy llama-server instead of killing its request |
 
@@ -273,6 +361,24 @@ Parking (2026-12-20):
   them), nor anything below 256 MiB.
 - **seethis is a separate ownbox tool.** gpu-share does not install it; without
   it, calls only evict, as before.
+
+Leases (2026-12-21):
+
+- **Lease state is in memory.** A broker restart forgets granted leases; their
+  processes then show as `unleased` until they exit (the learned peaks persist).
+  What the broker parked is re-adopted from `parked.json` as before.
+- **A job parked by a lease has no cap.** It waits until its VRAM fits again. If
+  the higher-class holder never leaves (a ComfyUI left resident), the job stays
+  frozen; `gpu-share status` shows it under `parked` with `for`.
+- **Cooperative, not enforced.** Nothing stops a process from using CUDA without
+  asking. The catch-all makes it visible and reclaimable, not prevented.
+- **Attribution is by process tree** (32 levels). A job that hands work to a
+  daemon outside its tree (cvoiced via HTTP, say) does not carry that VRAM.
+- **Busy LLMs are never reclaimed by a lease**, even an interactive one: only a
+  call stops an in-flight LLM request. An interactive lease waits for it.
+- **Live-tested only on a side-port broker** with torch stand-ins, at small
+  sizes: the box had swap 93% full, and after two global OOMs the harness now
+  refuses to run unless MemAvailable >= jobs + 2 GiB and SwapFree >= 1 GiB.
 
 ## Next steps
 
