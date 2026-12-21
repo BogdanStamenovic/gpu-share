@@ -152,10 +152,14 @@ func Default() Config {
 			RAMMarginMiB: 1024,
 			MaxS:         3600,
 			TimeoutS:     10,
-			NeverUnits:   []string{"cvoiced.service", "hotline-calld.service", "ollama.service", "gpu-share.service"},
-			NeverExe:     []string{"chrome", "chromium", "firefox", "gnome-shell", "Xwayland", "Xorg"},
-			MinMiB:       256,
-			Turbo:        true,
+			// hotlined is the Discord bridge and loads Whisper (~1.5 GB) while he is in a
+			// voice channel; hotline-ios and hotline-sipprobe are on the call path. Freezing
+			// any of them during a call would cut him off. Only hotlined uses the GPU today.
+			NeverUnits: []string{"cvoiced.service", "hotline-calld.service", "ollama.service", "gpu-share.service",
+				"hotlined.service", "hotline-ios.service", "hotline-sipprobe.service"},
+			NeverExe: []string{"chrome", "chromium", "firefox", "gnome-shell", "Xwayland", "Xorg"},
+			MinMiB:   256,
+			Turbo:    true,
 		},
 	}
 }

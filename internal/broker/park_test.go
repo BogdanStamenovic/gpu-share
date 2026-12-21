@@ -100,6 +100,7 @@ const (
 	pidOther  = 4004 // another user's process
 	pidChrome = 4005 // a browser's GPU process: same uid, foreign, never frozen
 	pidTiny   = 4006 // below min_mib
+	pidBridge = 4007 // hotlined with Discord-voice Whisper loaded
 )
 
 type clock struct{ t time.Time }
@@ -121,6 +122,7 @@ func testBroker(t *testing.T, f *fakeSeethis, dir string, ck *clock) *Broker {
 		pidOther:  {UID: os.Getuid() + 1, Unit: "x.service", Cmd: "someone else"},
 		pidChrome: {UID: os.Getuid(), Unit: "tmux-spawn-y.scope", Cmd: "/opt/google/chrome/chrome --type=gpu-process"},
 		pidTiny:   {UID: os.Getuid(), Unit: "tmux-spawn-z.scope", Cmd: "python tiny.py"},
+		pidBridge: {UID: os.Getuid(), Unit: "hotlined.service", Cmd: "hotlined"},
 	}
 	b.env = parkEnv{
 		gpuProcs: f.procs,
@@ -142,7 +144,7 @@ func beginCall(b *Broker, id string) {
 }
 
 func gpuSet() map[int]int {
-	return map[int]int{pidJob: 1258, pidCvoice: 2400, pidCalld: 1900, pidOther: 500, pidChrome: 900, pidTiny: 100}
+	return map[int]int{pidJob: 1258, pidCvoice: 2400, pidCalld: 1900, pidOther: 500, pidChrome: 900, pidTiny: 100, pidBridge: 1500}
 }
 
 func TestCallParksOnlyOtherUsersAndResumesAfter(t *testing.T) {
@@ -156,7 +158,7 @@ func TestCallParksOnlyOtherUsersAndResumesAfter(t *testing.T) {
 	if _, ok := f.gpu[pidJob]; ok {
 		t.Fatalf("job still on the GPU during the call; calls: %v", f.calls)
 	}
-	for _, pid := range []int{pidCvoice, pidCalld, pidOther, pidChrome, pidTiny} {
+	for _, pid := range []int{pidCvoice, pidCalld, pidOther, pidChrome, pidTiny, pidBridge} {
 		if _, ok := f.gpu[pid]; !ok {
 			t.Fatalf("pid %d was frozen but must never be", pid)
 		}
