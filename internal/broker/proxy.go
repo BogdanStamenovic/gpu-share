@@ -343,6 +343,7 @@ func (s *Server) control(w http.ResponseWriter, r *http.Request) {
 		Lease string `json:"lease"`
 		ID    string `json:"id"`
 		WaitS int    `json:"wait_s"`
+		Busy  bool   `json:"busy"`
 	}
 	path := strings.TrimPrefix(r.URL.Path, "/gpu-share/")
 	if mutating(path) && !loopbackPeer(r) {
@@ -377,6 +378,12 @@ func (s *Server) control(w http.ResponseWriter, r *http.Request) {
 	case "lease/renew":
 		if !s.B.LeaseRenew(req.Lease) {
 			jsonErr(w, 404, "no such lease (expired or reclaimed); lease again")
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true})
+	case "lease/busy":
+		if !s.B.LeaseBusy(req.Lease, req.Busy) {
+			jsonErr(w, 404, "no such lease")
 			return
 		}
 		writeJSON(w, map[string]any{"ok": true})

@@ -17,9 +17,11 @@ type Tenant struct {
 	Prio    int    `json:"prio"`
 	Class   string `json:"class,omitempty"`
 	Reclaim string `json:"reclaim,omitempty"` // jobs: park, stop, yield, restart, none
-	Lease   string `json:"lease,omitempty"`
-	PIDs    []int  `json:"pids,omitempty"`
-	pidMiB  map[int]int
+	// Reloadable job (a server): while Inflight == 0 it yields to any load.
+	Reloadable bool   `json:"reloadable,omitempty"`
+	Lease      string `json:"lease,omitempty"`
+	PIDs       []int  `json:"pids,omitempty"`
+	pidMiB     map[int]int
 }
 
 // Classes, highest first. A request may reclaim a job only of a strictly lower
@@ -33,6 +35,11 @@ var Classes = map[string]int{"call": 100, "interactive": 70, "llm": 50, "batch":
 const prioCvoiced = 5
 
 func isJob(t Tenant) bool { return t.Kind == "lease" || t.Kind == "unleased" }
+
+// idleServer: a reloadable job with nothing in progress costs only a restart.
+func idleServer(t Tenant) bool {
+	return t.Reloadable && t.Inflight == 0 && t.Reclaim != "park" && t.Reclaim != "none"
+}
 
 type Action struct {
 	Evict  Tenant `json:"evict"`
@@ -120,7 +127,7 @@ func MakePlan(in PlanIn) Plan {
 			continue
 		}
 		if isJob(t) {
-			if in.ForCall || t.Reclaim == "none" || t.Prio >= req {
+			if in.ForCall || t.Reclaim == "none" || (t.Prio >= req && !idleServer(t)) {
 				continue
 			}
 		} else if t.Inflight > 0 && !(in.ForCall && in.EvictInflight) {
@@ -131,6 +138,9 @@ func MakePlan(in PlanIn) Plan {
 	rank := func(t Tenant) int {
 		if t.Kind == "cvoiced" {
 			return 0 // cheapest to bring back: ~6 s, and calls warm it at ring time anyway
+		}
+		if isJob(t) && idleServer(t) {
+			return 1
 		}
 		if isJob(t) {
 			return 2 // a job is never idle: parking it pauses real work

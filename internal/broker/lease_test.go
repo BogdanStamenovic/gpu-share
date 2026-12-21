@@ -351,3 +351,82 @@ func TestMutatingEndpointsLoopbackOnly(t *testing.T) {
 		t.Fatalf("loopback call begin: %d", c)
 	}
 }
+
+// An idle reloadable server (ComfyUI) yields to an LLM load like an idle
+// ollama model; marked busy, it does not.
+func TestIdleReloadableServerYieldsBusyDoesNot(t *testing.T) {
+	ts := []Tenant{{Kind: "lease", Name: "local-image", MiB: 2800, Prio: Classes["interactive"], Reclaim: "stop", Reloadable: true}}
+	in := PlanIn{TotalMiB: 8188, UsedMiB: 2800, MarginMiB: 300, Tenants: ts, NeedMiB: 7000}
+	if p := MakePlan(in); len(p.Actions) != 1 || p.Short {
+		t.Fatalf("idle server must yield: %+v", p)
+	}
+	ts[0].Inflight = 1
+	if p := MakePlan(in); len(p.Actions) != 0 || !p.Short {
+		t.Fatalf("busy server must not yield to a lower class: %+v", p)
+	}
+	ts[0].Inflight, ts[0].Reloadable = 0, false
+	if p := MakePlan(in); len(p.Actions) != 0 {
+		t.Fatalf("a plain interactive lease must not yield to an LLM: %+v", p)
+	}
+}
+
+func TestBusyMarksCountAndLapse(t *testing.T) {
+	b, f, ck := leaseBroker(t, map[int]int{})
+	ctx := context.Background()
+	g, err := b.Lease(ctx, LeaseReq{Name: "local-image", MiB: 2800, Class: "interactive", PID: pidImg, Reclaim: "stop", Reloadable: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	f.gpu[pidImg] = 2800
+	f.mu.Unlock()
+	busy := func() int {
+		_, ts, _ := b.Snapshot(ctx)
+		return tenant(ts, "lease").Inflight
+	}
+	b.LeaseBusy(g.ID, true)
+	b.LeaseBusy(g.ID, true)
+	b.LeaseBusy(g.ID, false)
+	if busy() != 1 {
+		t.Fatalf("busy = %d, want 1", busy())
+	}
+	ck.t = ck.t.Add(busyTTL + time.Second) // the client died mid-request
+	if busy() != 0 {
+		t.Fatalf("a stale busy mark must lapse")
+	}
+	if _, err := b.Lease(ctx, LeaseReq{Name: "x", MiB: 100, PID: pidRun, Reclaim: "park", Reloadable: true}); err == nil {
+		t.Fatalf("reloadable with park must be refused")
+	}
+}
+
+// A learned peak + 10% above the card must still be grantable.
+func TestNeedCappedAtCard(t *testing.T) {
+	b, _, _ := leaseBroker(t, map[int]int{})
+	b.learnedJob["local-image"] = 7500
+	g, err := b.Lease(context.Background(), LeaseReq{Name: "local-image", MiB: 7400, Class: "interactive", PID: pidImg, WaitS: 1})
+	if err != nil || g.NeedMiB != 8188-300 {
+		t.Fatalf("grant %+v err %v", g, err)
+	}
+}
+
+// reclaim "stop" runs stop_cmd and ends the lease; the server leases again
+// when it next starts.
+func TestReclaimStopRunsStopCmdAndReleases(t *testing.T) {
+	b, _, _ := leaseBroker(t, map[int]int{})
+	ctx := context.Background()
+	marker := filepath.Join(t.TempDir(), "stopped")
+	g, err := b.Lease(ctx, LeaseReq{Name: "srv", MiB: 100, Class: "batch", PID: pidImg, Reclaim: "stop", StopCmd: "touch " + marker})
+	if err != nil {
+		t.Fatal(err)
+	}
+	how, err := b.reclaimJob(ctx, Tenant{Kind: "lease", Lease: g.ID, Reclaim: "stop"}, "test")
+	if err != nil || how != "stop" {
+		t.Fatalf("%s %v", how, err)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("stop_cmd did not run")
+	}
+	if st := b.Status(ctx); len(st["leases"].([]*jobLease)) != 0 {
+		t.Fatalf("stopped lease not released")
+	}
+}

@@ -39,10 +39,12 @@ usage:
       --name X       lease name (default: CMD's basename)
       --wait S       seconds to wait for room (default: broker's, 120)
       --reclaim R    park (default) | stop | none: how the broker may take the room back
+      --reloadable   CMD is a server cheap to restart: idle (not marked busy) it yields to any load
       --cpu-ok       if refused, run CMD anyway with CUDA_VISIBLE_DEVICES= and GPU_SHARE_DENIED=1
   gpu-share lease acquire --name X --mib N [--class C] [--pid P] [--reclaim R]
                   [--yield-url U] [--stop-cmd S] [--unit U] [--wait S]
   gpu-share lease renew|release LEASE
+  gpu-share lease busy|idle LEASE          mark a reloadable lease's server busy or done
 
 flags (before the command):
   -config PATH   default ~/.config/gpu-share/config.json (missing file = built-in defaults)
@@ -207,6 +209,7 @@ func newLeaseFlags(name string) *leaseFlags {
 	lf.fs.StringVar(&lf.req.Name, "name", "", "")
 	lf.fs.IntVar(&lf.req.WaitS, "wait", 0, "")
 	lf.fs.StringVar(&lf.req.Reclaim, "reclaim", "", "")
+	lf.fs.BoolVar(&lf.req.Reloadable, "reloadable", false, "")
 	return lf
 }
 
@@ -338,6 +341,12 @@ func leaseCmd(base string, argv []string) int {
 		}
 		body, _ := json.Marshal(map[string]string{"lease": argv[1]})
 		return client("POST", base+"/gpu-share/lease/"+argv[0], body)
+	case "busy", "idle":
+		if len(argv) != 2 {
+			die2("lease " + argv[0] + " needs LEASE")
+		}
+		body, _ := json.Marshal(map[string]any{"lease": argv[1], "busy": argv[0] == "busy"})
+		return client("POST", base+"/gpu-share/lease/busy", body)
 	case "acquire":
 		lf := newLeaseFlags("lease acquire")
 		lf.fs.IntVar(&lf.req.PID, "pid", 0, "")

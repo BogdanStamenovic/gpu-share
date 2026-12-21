@@ -41,6 +41,10 @@ type LeaseReq struct {
 	StopCmd  string `json:"stop_cmd,omitempty"`
 	Unit     string `json:"unit,omitempty"`
 	WaitS    int    `json:"wait_s,omitempty"`
+	// Reloadable: a server that is cheap to bring back (stop/yield/restart).
+	// While not marked busy (lease/busy) it yields to any admitted load, like
+	// an idle ollama model; while busy, only to a strictly higher class.
+	Reloadable bool `json:"reloadable,omitempty"`
 }
 
 type jobLease struct {
@@ -51,7 +55,13 @@ type jobLease struct {
 	PeakMiB int       `json:"peak_mib"` // measured, whole process tree
 	Granted time.Time `json:"granted"`
 	Expires time.Time `json:"expires,omitempty"` // only without a pid
+	// Busy counts lease/busy marks; a client that died mid-request would
+	// leave it up, so it lapses busyTTL after the last mark.
+	Busy     int       `json:"busy,omitempty"`
+	BusyMark time.Time `json:"busy_mark,omitempty"`
 }
+
+const busyTTL = 15 * time.Minute
 
 type LeaseGrant struct {
 	ID      string `json:"lease"`
@@ -104,6 +114,8 @@ func validate(r *LeaseReq) error {
 		return errors.New("reclaim restart needs unit")
 	case (r.Reclaim == "park" || r.Reclaim == "stop") && r.PID <= 0 && r.StopCmd == "":
 		return errors.New("reclaim " + r.Reclaim + " needs pid (or stop_cmd for stop)")
+	case r.Reloadable && (r.Reclaim == "park" || r.Reclaim == "none"):
+		return errors.New("reloadable needs reclaim stop, yield or restart")
 	}
 	return nil
 }
@@ -152,6 +164,9 @@ func (b *Broker) Lease(ctx context.Context, r LeaseReq) (LeaseGrant, error) {
 			return LeaseGrant{ID: l.ID, NeedMiB: l.NeedMiB, Unmanaged: true, TTLS: b.ttl(l)}, nil
 		}
 		need := b.leaseNeed(r)
+		if lim := g.TotalMiB - b.Cfg.MarginMiB; lim > 0 && need > lim {
+			need = lim // a learned peak + 10% can exceed the card; it ran, so it fits
+		}
 		p, why := b.leasePlan(g, ts, id, prio, r, need)
 		if why == "" {
 			b.evictFor(ctx, p.Actions, fmt.Sprintf("lease %s (%s)", r.Name, r.Class))
@@ -283,6 +298,31 @@ func (b *Broker) LeaseRenew(id string) bool {
 	return true
 }
 
+// LeaseBusy marks a reloadable lease's server busy (a request in progress) or
+// done with one.
+func (b *Broker) LeaseBusy(id string, busy bool) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	l, ok := b.jobs[id]
+	if !ok {
+		return false
+	}
+	if busy {
+		l.Busy++
+	} else if l.Busy > 0 {
+		l.Busy--
+	}
+	l.BusyMark = b.env.now()
+	return true
+}
+
+func (l *jobLease) busyNow(now time.Time) int {
+	if l.Busy > 0 && now.Sub(l.BusyMark) > busyTTL {
+		return 0
+	}
+	return l.Busy
+}
+
 func (b *Broker) LeaseRelease(id, why string) bool {
 	b.mu.Lock()
 	l, ok := b.jobs[id]
@@ -347,7 +387,8 @@ func (b *Broker) attributeLocked(procs map[int]int, known map[int]bool) []Tenant
 		if l := b.leaseOf(pid, byPID); l != nil {
 			t := lt[l.ID]
 			if t == nil {
-				t = &Tenant{Kind: "lease", Name: l.Name, Prio: l.Prio, Class: l.Class, Reclaim: l.Reclaim, Lease: l.ID, pidMiB: map[int]int{}}
+				t = &Tenant{Kind: "lease", Name: l.Name, Prio: l.Prio, Class: l.Class, Reclaim: l.Reclaim, Lease: l.ID,
+					Reloadable: l.Reloadable, Inflight: l.busyNow(b.env.now()), pidMiB: map[int]int{}}
 				lt[l.ID] = t
 			}
 			t.MiB += mib

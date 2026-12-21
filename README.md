@@ -172,6 +172,15 @@ with gpu_lease("news-clips", mib=1700, cls="batch") as lease:
   ComfyUI), `yield` (POST `yield_url`, the cvoiced pattern), `restart` (a
   stateless unit), `none` (never reclaimed; only calls can freeze it). Unleased
   jobs are parked. Nothing is killed for good.
+- **Reloadable servers.** A lease with `reloadable` (reclaim stop, yield or
+  restart) is a server that is cheap to bring back. While no request is in
+  progress it yields to any admitted load, exactly like an idle ollama model;
+  while marked busy (`POST lease/busy {"lease","busy":true}`, `gpu-share lease
+  busy|idle ID`, `gpu_share.busy()`) only to a strictly higher class. Marks
+  count, and lapse 15 min after the last one so a crashed client cannot pin the
+  server. local-image runs ComfyUI this way: `gpu-share run --class interactive
+  --reclaim stop --reloadable -- main.py ...`, busy only during a render, so a
+  ComfyUI an agent forgot to stop no longer keeps LLMs off the card.
 - **Parks for a lease are RAM-only** and need the job's VRAM plus
   `park.ram_margin_mib` free in RAM; otherwise the victim keeps running and the
   requester waits. Measured why: the first live run, with swap full, ended in a
@@ -191,7 +200,7 @@ with gpu_lease("news-clips", mib=1700, cls="batch") as lease:
   the tree every tick and keeps the peak per lease name in
   `state_dir/learned-leases.json`; once measured, the next lease reserves the
   peak + 10%, whatever the caller asked (an overestimate must not hold memory
-  forever).
+  forever), capped at the card minus `margin_mib` (it ran, so it fits).
   Until a fresh lease's process has allocated (`load_grace_s`, 120 s), its
   reservation counts as used, so two back-to-back grants cannot share the same
   free memory.
@@ -295,6 +304,7 @@ Job lease contract (everything that is not a call, ollama or the llama-server):
 | `POST /gpu-share/lease {"name","mib","class","pid","reclaim","yield_url","stop_cmd","unit","wait_s"}` | 200 `{"lease","need_mib",plan}` once there is room; 503 `{"reason","retry_after":30}` after `wait_s` (default 120, max 3600); 400 on a bad request |
 | `POST /gpu-share/lease/renew {"lease"}` | only for a lease without a pid |
 | `POST /gpu-share/lease/release {"lease"}` | `{"ok"}`; a pid-bound lease is also released when the pid exits |
+| `POST /gpu-share/lease/busy {"lease","busy"}` | marks a reloadable lease's server busy (true) or done with a request (false) |
 
 `lease` config: `default_wait_s` 120, `max_wait_s` 3600, `ttl_s` 90,
 `load_grace_s` 120, `resume_grace_s` 20, `unleased_yields_to` interactive.
@@ -379,6 +389,10 @@ Parking (2026-12-20):
 
 Leases (2026-12-21):
 
+- **A lease on a long-lived pid must be released on every exit path.** A
+  daemon that leases around a model load (hotlined's voice) is never reaped by
+  exit; an exception between acquire and use leaks the reservation until the
+  daemon restarts (hotline-80 fixed one such path in hotline f0831cc).
 - **Lease state is in memory.** A broker restart forgets granted leases; their
   processes then show as `unleased` until they exit (the learned peaks persist).
   What the broker parked is re-adopted from `parked.json` as before.

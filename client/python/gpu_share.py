@@ -1,7 +1,8 @@
 """Ask gpu-share for GPU room before loading a model.
 
 Vendored copy of gpu-share's client/python/gpu_share.py (version 1). Edit the
-original in the gpu-share repo and re-copy, not this file. Stdlib only, so it
+original in the gpu-share repo and re-copy, not this file. Version 1 copies keep
+working; version 2 adds reloadable= and busy(). Stdlib only, so it
 drops into any venv.
 
     from gpu_share import gpu_lease
@@ -34,7 +35,7 @@ import sys
 import urllib.error
 import urllib.request
 
-VERSION = 1
+VERSION = 2  # 2: reloadable leases and busy()
 URL = os.environ.get("GPU_SHARE_URL", "http://127.0.0.1:11434")
 CLASSES = ("interactive", "llm", "batch")
 
@@ -97,6 +98,7 @@ def acquire(
     stop_cmd: str | None = None,
     unit: str | None = None,
     cpu_ok: bool = False,
+    reloadable: bool = False,
 ) -> Lease:
     """Request room; returns a Lease. See the module docstring."""
     if cls not in CLASSES:
@@ -106,7 +108,8 @@ def acquire(
     if os.environ.get("GPU_SHARE_LEASE"):
         return Lease(None, "cuda", False, "covered by the parent's lease")
     body = {"name": name, "mib": int(mib), "class": cls, "reclaim": reclaim, "pid": pid or os.getpid()}
-    for k, v in (("wait_s", wait_s), ("yield_url", yield_url), ("stop_cmd", stop_cmd), ("unit", unit)):
+    for k, v in (("wait_s", wait_s), ("yield_url", yield_url), ("stop_cmd", stop_cmd), ("unit", unit),
+                 ("reloadable", reloadable)):
         if v:
             body[k] = v
     try:
@@ -126,6 +129,19 @@ def acquire(
         _warn("broker has no lease endpoint (older gpu-share); using the GPU unmanaged")
         return Lease(None, "cuda", False, "broker without leases")
     raise ValueError(f"gpu-share refused the lease: {reason}")
+
+
+def busy(lease_id: str, is_busy: bool) -> None:
+    """Mark a reloadable lease's server busy (a request in progress) or done.
+
+    An idle reloadable server yields to any admitted load; a busy one only to a
+    higher class. Marks lapse 15 min after the last one, so a crashed client
+    cannot pin it. Best effort: errors are ignored.
+    """
+    try:
+        _post("/gpu-share/lease/busy", {"lease": lease_id, "busy": bool(is_busy)}, timeout=5)
+    except (OSError, ValueError):
+        pass
 
 
 def release(lease_id: str) -> None:
