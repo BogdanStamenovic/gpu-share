@@ -24,6 +24,23 @@ Report: https://claude.ai/artifact/M2dXnVNrndfKRULptyBgcL (private; source in re
 - Not yet exercised with a real phone call; asked Bogdan to call in.
 - Not built: the RAM and CPU-time equivalents (README "Next steps").
 
+## 2026-12-21: the whole GPU behind gpu-share (gpu-share-f8)
+- Job leases: POST /gpu-share/lease (loopback only), `gpu-share run`, client/python/gpu_share.py
+  (vendored as _gpu_share.py by consumers). Unleased CUDA processes are tenants too. README
+  "Every GPU job goes through a lease". Learned peaks: ~/.local/state/gpu-share/learned-leases.json.
+- Deployed: 00bcd42 (hotlined & call path in never_units), d925c98+29832f3 (leases, loopback
+  guard, safe park modes). 40204ea (reloadable leases + lease/busy for local-image) was
+  committed and waiting on hotline-80's review when this was written; check `git log origin/main`.
+- Wired: news-sound 3024b9e, anchor-voice 8a883f4, news-clips, roomsight (all ownbox pushed),
+  fgc-matchwatch f1e8305 (git only: the tool is not deployed, its venv is gone), hotline
+  f98351c + hotline-80's f0831cc (hotlined restarted 04:08), local-image imagegen.py (edited in
+  place; ~/.claude/skills/local-image is untracked, backup in the session scratchpad).
+- hotline-call: findings and the lease contract sent to hotline-call-9a; their changes wait on Bogdan.
+- Not measured: the real VRAM peaks of MusicGen/Chatterbox (first guesses 4500 MiB); they learn
+  on the first morning brief. No live GPU runs of consumers: hotline-80's RAM rule
+  (MemAvailable >= jobs + 2 GiB, SwapFree >= 1 GiB) was not met.
+- Open for Bogdan: unleased_yields_to (default interactive; hotline-80 put it to him).
+
 ## Open / next
 - Bogdan: default KV profile (turbo3 262k, KLD 0.0246, vs q8_0 128k, KLD 0.0025).
 - Not built: an /api/chat and /api/generate translator for routed models (they go to stock ollama).
