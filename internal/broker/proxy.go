@@ -11,6 +11,8 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -56,8 +58,8 @@ func writeJSON(w http.ResponseWriter, v any) {
 
 // Paths whose requests the turbo llama-server answers itself. ollama-native
 // /api/chat and /api/generate for a routed model go to ollama instead (with
-// llama-server stopped first): llama-server does not speak that protocol, and
-// translating it is not built yet.
+// llama-server stopped first), unless the profile is a bare GGUF: then they
+// are translated (native.go).
 var turboPaths = map[string]bool{"/v1/chat/completions": true, "/v1/completions": true}
 
 var modelPaths = map[string]bool{"/api/chat": true, "/api/generate": true, "/api/embed": true,
@@ -135,7 +137,24 @@ func (s *Server) model(w http.ResponseWriter, r *http.Request) {
 	prof, routed := s.B.Cfg.Models[name]
 	var t Target
 	var proxy *httputil.ReverseProxy
+	ggufOnly := routed && s.B.Cfg.Profiles[prof].ggufOnly()
+	var nativeReq map[string]any
+	var nativeLoad bool
 	switch {
+	case ggufOnly && nativePath(r.URL.Path):
+		if nativeReq, nativeLoad, err = toOpenAI(r.URL.Path, m); err != nil {
+			jsonErr(w, 400, err.Error())
+			return
+		}
+		t = Target{Kind: "turbo", Name: prof, Aliases: s.aliasesFor(prof)}
+		if nativeLoad && isUnload(m) {
+			s.B.stopTurboIfIdle(prof)
+			nativeEmpty(w, r.URL.Path, name, "unload")
+			return
+		}
+	case ggufOnly && !turboPaths[r.URL.Path]:
+		jsonErr(w, 400, name+" does not do embeddings")
+		return
 	case routed && turboPaths[r.URL.Path]:
 		t = Target{Kind: "turbo", Name: prof, Aliases: s.aliasesFor(prof)}
 		proxy = s.toTurbo
@@ -164,7 +183,7 @@ func (s *Server) model(w http.ResponseWriter, r *http.Request) {
 	}
 	if !s.fastResident(r.Context(), t) {
 		err := s.B.Admit(r.Context(), t)
-		if err != nil && !errors.Is(err, ErrHeld) && t.Kind == "turbo" {
+		if err != nil && !errors.Is(err, ErrHeld) && t.Kind == "turbo" && !ggufOnly {
 			// The fork is a quality feature, not a dependency: if llama-server
 			// cannot start (binary missing, crash on load), stock ollama still
 			// answers, with its own smaller context.
@@ -192,6 +211,14 @@ func (s *Server) model(w http.ResponseWriter, r *http.Request) {
 	}
 	done := s.B.Begin(t.Key())
 	defer done()
+	switch {
+	case nativeLoad:
+		nativeEmpty(w, r.URL.Path, name, "load")
+		return
+	case nativeReq != nil:
+		s.native(r.Context(), w, r.URL.Path, name, m, nativeReq)
+		return
+	}
 	proxy.ServeHTTP(w, r)
 }
 
@@ -241,6 +268,23 @@ func (s *Server) ps(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, out)
 }
 
+// ggufStat sums the shards of a split GGUF (name-00001-of-00002.gguf).
+func ggufStat(path string) (size int64, mod time.Time) {
+	files := []string{path}
+	if i := strings.LastIndex(path, "-00001-of-"); i > 0 {
+		if g, _ := filepath.Glob(path[:i] + "-*-of-*.gguf"); len(g) > 0 {
+			files = g
+		}
+	}
+	for _, f := range files {
+		if st, err := os.Stat(f); err == nil {
+			size += st.Size()
+			mod = st.ModTime()
+		}
+	}
+	return size, mod
+}
+
 // listing adds the alias names (e.g. piccolo-gorgone:9b-q8) that only the
 // broker knows to ollama's model lists.
 func (s *Server) listing(w http.ResponseWriter, r *http.Request) {
@@ -272,7 +316,21 @@ func (s *Server) listing(w http.ResponseWriter, r *http.Request) {
 		if _, ok := have[name]; ok {
 			continue
 		}
-		base, ok := have[s.B.Cfg.Profiles[prof].OllamaModel]
+		p := s.B.Cfg.Profiles[prof]
+		if p.ggufOnly() {
+			size, mod := ggufStat(p.GGUF)
+			if size == 0 {
+				continue // the disk it lives on is not mounted
+			}
+			if idKey == "id" {
+				items = append(items, map[string]any{"id": name, "object": "model", "created": mod.Unix(), "owned_by": "gpu-share"})
+			} else {
+				items = append(items, map[string]any{"name": name, "model": name, "size": size, "modified_at": mod,
+					"digest": "", "details": map[string]any{"format": "gguf"}})
+			}
+			continue
+		}
+		base, ok := have[p.OllamaModel]
 		if !ok {
 			continue
 		}
@@ -311,6 +369,16 @@ func (s *Server) show(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p := s.B.Cfg.Profiles[prof]
+	if p.ggufOnly() {
+		writeJSON(w, map[string]any{
+			"parameters":   "num_ctx                        " + strconv.Itoa(p.Ctx),
+			"details":      map[string]any{"format": "gguf"},
+			"model_info":   map[string]any{"general.architecture": "gguf", "gguf.context_length": p.Ctx},
+			"capabilities": []string{"completion", "tools", "thinking"},
+			"gpu_share":    map[string]any{"profile": prof, "ctx": p.Ctx, "gguf": p.GGUF},
+		})
+		return
+	}
 	m["model"] = p.OllamaModel
 	delete(m, "name")
 	body, _ = json.Marshal(m)

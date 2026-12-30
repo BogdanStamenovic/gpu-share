@@ -55,9 +55,11 @@ func (t *Turbo) Args(name string, p Profile, aliases []string) ([]string, error)
 			return nil, err
 		}
 	}
-	args := []string{"-m", gguf, "-c", strconv.Itoa(p.Ctx), "-ngl", "99", "-fa", "on",
-		"-ctk", p.CacheK, "-ctv", p.CacheV, "-np", "1",
-		"--host", "127.0.0.1", "--port", strconv.Itoa(t.Port), "--jinja"}
+	args := []string{"-m", gguf, "-c", strconv.Itoa(p.Ctx)}
+	if !p.Fit {
+		args = append(args, "-ngl", "99", "-fa", "on", "-ctk", p.CacheK, "-ctv", p.CacheV)
+	}
+	args = append(args, "-np", "1", "--host", "127.0.0.1", "--port", strconv.Itoa(t.Port), "--jinja")
 	for _, a := range aliases {
 		args = append(args, "--alias", a)
 	}
@@ -103,7 +105,17 @@ func (t *Turbo) Start(ctx context.Context, name string, p Profile, aliases []str
 	if err != nil {
 		return err
 	}
-	cmd := exec.Command(t.Bin, args...)
+	bin := t.Bin
+	if p.LlamaServer != "" {
+		bin = p.LlamaServer
+	}
+	cmd := exec.Command(bin, args...)
+	if len(p.Env) > 0 {
+		cmd.Env = os.Environ()
+		for k, v := range p.Env {
+			cmd.Env = append(cmd.Env, k+"="+v)
+		}
+	}
 	cmd.Stdout, cmd.Stderr = logf, logf
 	// If the broker dies, the child must not keep 7 GB of VRAM with nobody to stop it.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM}

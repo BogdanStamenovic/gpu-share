@@ -546,6 +546,19 @@ func (b *Broker) pollCallHealth(ctx context.Context) {
 	}
 }
 
+// stopTurboIfIdle is a client's unload request: it never cuts a running answer.
+func (b *Broker) stopTurboIfIdle(prof string) {
+	b.loadMu.Lock()
+	defer b.loadMu.Unlock()
+	run, pid := b.Turbo.Running()
+	b.mu.Lock()
+	busy := b.inflight["turbo:"+prof] > 0
+	b.mu.Unlock()
+	if run == prof && !busy && !b.isParked(pid) {
+		b.Turbo.Stop()
+	}
+}
+
 func (b *Broker) stopIdleTurbo() {
 	prof, _ := b.Turbo.Running()
 	if prof == "" {

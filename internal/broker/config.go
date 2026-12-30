@@ -22,7 +22,18 @@ type Profile struct {
 	CacheV      string   `json:"cache_v"`
 	MiB         int      `json:"mib"` // measured VRAM footprint once loaded
 	ExtraArgs   []string `json:"extra_args,omitempty"`
+	// Another llama-server build for this profile, with its environment (e.g.
+	// LD_LIBRARY_PATH): an architecture the turbo3 fork does not know yet.
+	LlamaServer string            `json:"llama_server,omitempty"`
+	Env         map[string]string `json:"env,omitempty"`
+	// Fit leaves layer placement and KV types to that build (extra_args, e.g.
+	// --moe-cache-fit): no -ngl, -fa, -ctk or -ctv from the broker.
+	Fit bool `json:"fit,omitempty"`
 }
+
+// ggufOnly: no ollama model behind the profile, so stock ollama can neither
+// answer its native endpoints nor be the fallback.
+func (p Profile) ggufOnly() bool { return p.OllamaModel == "" }
 
 type Config struct {
 	Listen     string `json:"listen"`
@@ -207,6 +218,11 @@ func Load(path string) (Config, error) {
 	}
 	if _, ok := Classes[c.Lease.UnleasedYieldsTo]; !ok {
 		return c, fmt.Errorf("lease.unleased_yields_to %q: want call, interactive, llm or batch", c.Lease.UnleasedYieldsTo)
+	}
+	for name, p := range c.Profiles {
+		if p.OllamaModel == "" && p.GGUF == "" {
+			return c, fmt.Errorf("profile %q needs ollama_model or gguf", name)
+		}
 	}
 	for name, prof := range c.Models {
 		if _, ok := c.Profiles[prof]; !ok {

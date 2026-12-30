@@ -104,7 +104,11 @@ func main() {
 			fmt.Fprintln(os.Stderr, "gpu-share:", err)
 			os.Exit(1)
 		}
-		fmt.Println(cfg.LlamaServer + " " + strings.Join(a, " "))
+		bin := cfg.LlamaServer
+		if p := cfg.Profiles[prof]; p.LlamaServer != "" {
+			bin = p.LlamaServer
+		}
+		fmt.Println(bin + " " + strings.Join(a, " "))
 	case "call":
 		if len(args) < 2 {
 			die2("call begin|renew|end")

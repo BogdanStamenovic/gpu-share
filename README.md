@@ -258,6 +258,23 @@ a top-k approximation. Hence two profiles:
 
 Which one is the default name is his call. It is one line in `config.json`.
 
+### Models that are not in ollama
+
+A profile may name a `gguf` instead of an `ollama_model`, and bring its own
+`llama_server` build and `env`, for an architecture the turbo3 fork cannot load.
+`fit: true` leaves layer placement and KV types to that build.
+
+| Name clients send | Profile | Measured 2026-12-30 |
+|---|---|---|
+| `qwen4:35b` | Qwen4-35B-A3B UD-IQ2_XXS @32768, llama.cpp b13806 `--moe-cache-fit` | about 6.9 GB VRAM, 48-64 tok/s |
+
+It appears in `/api/tags` and `/v1/models` like any other name. `/v1/chat/completions`
+is passed through; ollama-native `/api/chat` and `/api/generate` are translated to it
+(`internal/broker/native.go`): streaming, thinking, tool calls, `options`, `format`,
+load and unload. There is no stock-ollama fallback: if its llama-server cannot start,
+the request gets a 503. No images and no embeddings. `options.num_ctx` is ignored, as
+the context is fixed by the profile.
+
 ## Install
 
 ```sh
@@ -330,8 +347,8 @@ What works today has been exercised on the 4060 (2026-11-02, side port): yield,
 cold start, tool calls, a 90k prompt, call hold and release, profile switch,
 eviction for an ollama load, split repair, idle stop. What does not exist yet, or is weak:
 
-- **Ollama-native `/api/chat` and `/api/generate` for a routed model go to stock
-  ollama** (64k, q8_0), after the llama-server is stopped. llama-server does not
+- **Ollama-native `/api/chat` and `/api/generate` for a routed model with an
+  `ollama_model` go to stock ollama** (64k, q8_0), after the llama-server is stopped. llama-server does not
   speak that protocol, and a translator is not built. OpenHands uses `/v1`, so it
   gets turbo3. A local agent on `/api/chat` does not.
 - **Reasoning field name differs.** Ollama's `/v1` returns `message.reasoning`;
