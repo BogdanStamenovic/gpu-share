@@ -42,7 +42,15 @@ func NewServer(b *Broker) (*Server, error) {
 		}
 		return p
 	}
-	return &Server{B: b, toOllama: mk(ou), toTurbo: mk(tu)}, nil
+	turbo := mk(tu)
+	direct := turbo.Director
+	turbo.Director = func(r *http.Request) {
+		direct(r)
+		if u, err := url.Parse(b.Turbo.URL()); err == nil {
+			r.URL.Host = u.Host // each llama-server build has its own port
+		}
+	}
+	return &Server{B: b, toOllama: mk(ou), toTurbo: turbo}, nil
 }
 
 func jsonErr(w http.ResponseWriter, code int, msg string) {

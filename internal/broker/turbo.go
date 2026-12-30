@@ -25,11 +25,28 @@ type Turbo struct {
 	mu      sync.Mutex
 	cmd     *exec.Cmd
 	profile string
+	curPort int
 	done    chan struct{}
 	started time.Time
 }
 
-func (t *Turbo) URL() string { return fmt.Sprintf("http://127.0.0.1:%d", t.Port) }
+// URL is where the running profile answers; the default port when none runs.
+func (t *Turbo) URL() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	port := t.Port
+	if t.cmd != nil && t.curPort != 0 {
+		port = t.curPort
+	}
+	return fmt.Sprintf("http://127.0.0.1:%d", port)
+}
+
+func (t *Turbo) portFor(p Profile) int {
+	if p.Port != 0 {
+		return p.Port
+	}
+	return t.Port
+}
 
 // Running returns the loaded profile name, or "".
 func (t *Turbo) Running() (string, int) {
@@ -59,7 +76,7 @@ func (t *Turbo) Args(name string, p Profile, aliases []string) ([]string, error)
 	if !p.Fit {
 		args = append(args, "-ngl", "99", "-fa", "on", "-ctk", p.CacheK, "-ctv", p.CacheV)
 	}
-	args = append(args, "-np", "1", "--host", "127.0.0.1", "--port", strconv.Itoa(t.Port), "--jinja")
+	args = append(args, "-np", "1", "--host", "127.0.0.1", "--port", strconv.Itoa(t.portFor(p)), "--jinja")
 	for _, a := range aliases {
 		args = append(args, "--alias", a)
 	}
@@ -125,7 +142,7 @@ func (t *Turbo) Start(ctx context.Context, name string, p Profile, aliases []str
 	}
 	done := make(chan struct{})
 	t.mu.Lock()
-	t.cmd, t.profile, t.done, t.started = cmd, name, done, time.Now()
+	t.cmd, t.profile, t.curPort, t.done, t.started = cmd, name, t.portFor(p), done, time.Now()
 	t.mu.Unlock()
 	go func() { cmd.Wait(); logf.Close(); t.clear(cmd); close(done) }()
 	log.Printf("turbo: started %s pid %d (ctx %d, K %s, V %s)", name, cmd.Process.Pid, p.Ctx, p.CacheK, p.CacheV)

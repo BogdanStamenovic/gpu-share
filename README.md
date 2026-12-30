@@ -261,7 +261,9 @@ Which one is the default name is his call. It is one line in `config.json`.
 ### Models that are not in ollama
 
 A profile may name a `gguf` instead of an `ollama_model`, and bring its own
-`llama_server` build and `env`, for an architecture the turbo3 fork cannot load.
+`llama_server` build, `env` and `port`, for an architecture the turbo3 fork cannot
+load. The port must differ from `turbo_port`: on the shared one, piccolo could not
+start right after Qwen stopped ("couldn't bind HTTP server socket").
 `fit: true` leaves layer placement and KV types to that build.
 
 | Name clients send | Profile | Measured 2026-12-30 |

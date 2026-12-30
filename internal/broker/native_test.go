@@ -144,6 +144,19 @@ func TestListingIncludesBareGGUF(t *testing.T) {
 	}
 }
 
+func TestProfilePortReachesTheRunningServer(t *testing.T) {
+	s := ggufServer(t, func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "from own port") })
+	s.B.Turbo.curPort, s.B.Turbo.Port = s.B.Turbo.Port, 1
+	if w := post(s, "/v1/chat/completions", `{"model":"big:35b"}`); w.Body.String() != "from own port" {
+		t.Errorf("%d %s", w.Code, w.Body)
+	}
+	cfg := filepath.Join(t.TempDir(), "c.json")
+	os.WriteFile(cfg, []byte(`{"profiles":{"x":{"gguf":"/m","llama_server":"/b"}}}`), 0o644)
+	if _, err := Load(cfg); err == nil {
+		t.Error("a profile with its own build and no port was accepted")
+	}
+}
+
 func TestArgsFitLeavesPlacementAlone(t *testing.T) {
 	tb := &Turbo{Port: 1}
 	fit, err := tb.Args("bare", Profile{GGUF: "/m.gguf", Ctx: 4096, Fit: true, ExtraArgs: []string{"--moe-cache-fit"}}, []string{"big:35b"})

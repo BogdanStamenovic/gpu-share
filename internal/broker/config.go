@@ -26,6 +26,9 @@ type Profile struct {
 	// LD_LIBRARY_PATH): an architecture the turbo3 fork does not know yet.
 	LlamaServer string            `json:"llama_server,omitempty"`
 	Env         map[string]string `json:"env,omitempty"`
+	// Port for that build. It must differ from turbo_port: the turbo3 fork cannot
+	// bind a port another build closed moments ago (seen 2026-12-30, on a switch).
+	Port int `json:"port,omitempty"`
 	// Fit leaves layer placement and KV types to that build (extra_args, e.g.
 	// --moe-cache-fit): no -ngl, -fa, -ctk or -ctv from the broker.
 	Fit bool `json:"fit,omitempty"`
@@ -222,6 +225,9 @@ func Load(path string) (Config, error) {
 	for name, p := range c.Profiles {
 		if p.OllamaModel == "" && p.GGUF == "" {
 			return c, fmt.Errorf("profile %q needs ollama_model or gguf", name)
+		}
+		if p.LlamaServer != "" && (p.Port == 0 || p.Port == c.TurboPort) {
+			return c, fmt.Errorf("profile %q has its own llama_server and needs its own port", name)
 		}
 	}
 	for name, prof := range c.Models {
